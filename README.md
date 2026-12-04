@@ -14,7 +14,7 @@
 </p>
 
 <a href='https://arxiv.org/abs/2611.32786'><img src='https://img.shields.io/badge/arXiv-2611.32786-b31b1b?logo=arxiv&logoColor=b31b1b&labelColor=white'></a> &ensp;
-<a href='https://sim-pwm.pages.dev/'><img src='https://img.shields.io/badge/project-page-green?logo=googlechrome&logoColor=green&labelColor=white'></a> &ensp;
+<a href='https://tingtingliao.github.io/SimPWM/'><img src='https://img.shields.io/badge/project-page-green?logo=googlechrome&logoColor=green&labelColor=white'></a> &ensp;
 <a href='https://huggingface.co/Luffuly/SimPWM-H3-C'><img src='docs/media/badge_weights.svg'></a> &ensp;
 <a href='LICENSE'><img src='https://img.shields.io/badge/license-MIT-blue?labelColor=white'></a>
 
