@@ -96,7 +96,8 @@ def _object(a):
 def parse(raw):
     """'none' or the object name (PARSE_RULE)."""
     a = _clean(raw)
-    if a in NONE_WORDS or re.match(r"^(?:no|none)\b", a):
+    if (a in NONE_WORDS or re.match(r"^(?:no|none|nothing)\b", a)
+            or re.search(r"\b(?:does not|doesn't|did not|didn't|is not|isn't|not)\s+(?:pick|lift|grasp|hold)", a)):
         return "none"
     if re.match(r"^yes\b", a):
         o = _object(re.sub(r"^yes\b[\s,.:;!-]*", "", a))
@@ -171,7 +172,7 @@ def match_stage(root, names, gt_dir, tasks):
         for p in sorted((Path(root) / name).glob("*.json")):
             r = json.loads(p.read_text())
             idx = r["idx"]
-            if idx not in gt or "agree" in r:
+            if idx not in gt or ("agree" in r and r.get("gt_raw") == gt[idx]["raw"]):
                 continue
             g, q = parse(gt[idx]["raw"]), parse(r["raw"])
             r["parsed"] = q
@@ -209,8 +210,11 @@ def summary_stage(root, names, gt_dir):
         gt=dict(n=len(gt), none=sum(r["parsed"] == "none" for r in gt.values()),
                 object=sum(r["parsed"] != "none" for r in gt.values())),
         methods={})
+    by_name = {name: {r["idx"]: r for r in matched(Path(root) / name)} for name in names}
+    common = sorted(set.intersection(*(set(d) for d in by_name.values()))) if by_name else []
+    res["n_common"] = len(common)
     for name in names:
-        rs = matched(Path(root) / name)
+        rs = [by_name[name][i] for i in common]
         res["methods"][name] = dict(**metrics(rs), says_object=float(np.mean([r["parsed"] != "none" for r in rs]))
                                     if rs else None,
                                     same_object_vlm_calls=sum(r["same_raw"] not in (None, "identical") for r in rs))

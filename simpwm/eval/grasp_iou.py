@@ -151,8 +151,10 @@ def episode(run, idx, emb, n=N, strict=True, out=None, gt_run=None):
     hm = {int(k): m for k, m in zip(z["obj_ids"], z["masks0"]) if int(k) in held}
     hm.update({int(k): m for k, m in zip(z["phantom_ids"], z["phantom_masks0"]) if int(k) in held})
     pairs = [(k, j) for k, a in hm.items() for j, b in enumerate(tg) if same_object(a, b)]
-    if n_real and hm:
-        grasp = "undecided" if not tg else "same" if pairs else "nested" if any(
+    if n_real and not tg:
+        grasp = "undecided"
+    elif n_real and hm:
+        grasp = "same" if pairs else "nested" if any(
             nested(a, b) for a in hm.values() for b in tg) else "diff"
     else:
         grasp = "miss" if n_real else "fp" if hm else "none"

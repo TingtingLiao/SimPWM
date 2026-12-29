@@ -86,17 +86,22 @@ def rlds(out, cams, download_dir, task=0, n_tasks=1):
 
 
 def _match(zed, sl, ref):
-    """index of the .svo frame (among the first SEARCH) whose left view best matches the loader's frame (RGB, small)."""
+    """index of the .svo frame (among the first SEARCH) whose upright left or 180-deg-rotated right view best matches
+    the loader's frame (RGB, small)."""
     import cv2
 
-    m, errs = sl.Mat(), []
+    m_l, m_r, errs = sl.Mat(), sl.Mat(), []
+    rf = cv2.resize(ref, SMALL).astype(np.float32)
     zed.set_svo_position(0)
     for _ in range(SEARCH):
         if zed.grab(sl.RuntimeParameters()) != sl.ERROR_CODE.SUCCESS:
             break
-        zed.retrieve_image(m, sl.VIEW.LEFT)
-        im = cv2.resize(cv2.cvtColor(m.get_data()[:, :, :3], cv2.COLOR_BGR2RGB), SMALL, interpolation=cv2.INTER_AREA)
-        errs.append(float(np.abs(im.astype(np.float32) - cv2.resize(ref, SMALL).astype(np.float32)).mean()))
+        zed.retrieve_image(m_l, sl.VIEW.LEFT)
+        zed.retrieve_image(m_r, sl.VIEW.RIGHT)
+        im_l = cv2.resize(cv2.cvtColor(m_l.get_data()[:, :, :3], cv2.COLOR_BGR2RGB), SMALL, interpolation=cv2.INTER_AREA)
+        im_r = cv2.resize(cv2.cvtColor(m_r.get_data()[::-1, ::-1, :3], cv2.COLOR_BGR2RGB), SMALL, interpolation=cv2.INTER_AREA)
+        errs.append(float(min(np.abs(im_l.astype(np.float32) - rf).mean(),
+                              np.abs(im_r.astype(np.float32) - rf).mean())))
     return int(np.argmin(errs)), errs
 
 

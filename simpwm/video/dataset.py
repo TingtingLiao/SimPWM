@@ -37,7 +37,7 @@ from simpwm import paths
 from simpwm.droid import data as droid_data
 from simpwm.droid.run import CWM_FPS, CWM_HW
 from simpwm.sim.render import C_ARM, CWM_MAP, CWM_OBJ
-from simpwm.video.common import caption, parser, read_frames, size_arg, write_jsonl, write_video
+from simpwm.video.common import caption, link as symlink, parser, read_frames, size_arg, write_jsonl, write_video
 
 SIZE = (768, 448)  # default output size (W, H)
 CLIP_FRAMES = 97  # clip length in frames (8k + 1), from the first recorded step
@@ -135,17 +135,26 @@ def raw_frames(idx, ep, need, stereo_dir=STEREO_DIR):
     if not f.exists():
         return None
     r = imageio.get_reader(f)
-    if r.count_frames() != len(ep["frames"]):
+    try:
+        if r.count_frames() != len(ep["frames"]):
+            return None
+        need_set = set(need)
+        want = need_set | {0}
+        out = {}
+        for t, im in enumerate(r):
+            if t in want:
+                out[t] = im
+            if len(out) == len(want):
+                break
+    finally:
+        r.close()
+    if 0 not in out:
         return None
-    need, out = set(need), {}
-    for t, im in enumerate(r):
-        if t in need:
-            out[t] = im
-        if len(out) == len(need):
-            break
     small = cv2.resize(out[0], ep["frames"][0].shape[1::-1], interpolation=cv2.INTER_AREA).astype(np.float32)
     if np.abs(small - ep["frames"][0].astype(np.float32)).mean() > RAW_MATCH_MAX:
         return None
+    if 0 not in need_set:
+        out.pop(0, None)
     return out
 
 
@@ -193,9 +202,15 @@ def _link_pair(out, idx, src, size, n):
     cap.release()
     if not all(r.exists() for r in refs.values()) or not good or frames < n:
         return False
+    for r in refs.values():
+        rcap = cv2.VideoCapture(str(r))
+        rcnt = int(rcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        rcap.release()
+        if rcnt < n:
+            return False
     for d, r in refs.items():
-        (out / d / f"{idx}.mp4").symlink_to(r.resolve())
-    (out / "videos" / f"{idx}.mp4").symlink_to(f.resolve())
+        symlink(r.resolve(), out / d / f"{idx}.mp4")
+    symlink(f.resolve(), out / "videos" / f"{idx}.mp4")
     imageio.imwrite(out / "first" / f"{idx}.png", cv2.resize(first[..., ::-1], (W, H), interpolation=cv2.INTER_AREA))
     return True
 
@@ -219,6 +234,9 @@ def _encode_pair(out, idx, src, ep, size, n, raw, stereo_dir):
             print("skip (no raw-resolution proxy)", idx, flush=True)
             return False
         ref = read_frames(hi, n)
+        if len(ref) < n:
+            print("skip (short raw-resolution proxy)", idx, len(ref), flush=True)
+            return False
     else:
         ref = [control_frame(np.fromfile(cond / f"{k:06d}.depth.f32", np.float32).reshape(CWM_HW),
                              np.array(Image.open(cond / f"{k:06d}.semantic_id.png")), (W, H)) for k in range(n)]
@@ -238,11 +256,19 @@ def build(run, out, idxs, size=SIZE, clip_frames=CLIP_FRAMES, raw=False, link=Fa
     rows = []
     for idx in idxs:
         src = Path(run) / f"droid_{idx:05d}"
-        # link mode reads only the raw-resolution proxies (the 24 fps conditions/ frames may stop before n)
-        if not ((src / "info.json").exists() if link else (src / "conditions" / f"{n - 1:06d}.depth.f32").exists()):
+        # link mode reads only the raw-resolution proxies; raw mode reads ref_WxH.mp4 (not 24 fps depth.f32)
+        if link:
+            ready = (src / "info.json").exists()
+        elif raw:
+            ready = (src / "conditions" / f"ref_{size[0]}x{size[1]}.mp4").exists()
+        else:
+            ready = (src / "conditions" / f"{n - 1:06d}.depth.f32").exists()
+        if not ready:
             print("skip (no conditions)", idx, flush=True)
             continue
-        if (out / "videos" / f"{idx}.mp4").exists():
+        have_out = (out / "videos" / f"{idx}.mp4").exists() and (out / "refs" / f"{idx}.mp4").exists() and (
+            not link or (out / "refs_depth" / f"{idx}.mp4").exists())
+        if have_out:
             text = (src / "prompt.txt").read_text() if (src / "prompt.txt").exists() else ""
         elif link:
             if not _link_pair(out, idx, src, size, n):

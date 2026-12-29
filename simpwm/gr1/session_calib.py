@@ -93,9 +93,10 @@ def nelder_mead(f, x0, step, maxfev):
 
 def camera_objective(calib, scorer):
     """-IoU of calib.apply(calib, x), 1 outside the distortion's valid range."""
+    k1_0, k2_0 = calib["dist"]
 
     def f(x):
-        if not (-0.6 < x[7] < 0.4 and -0.3 < x[8] < 0.3):
+        if not (-0.6 < k1_0 + x[7] < 0.4 and -0.3 < k2_0 + x[8] < 0.3):
             return 1.0
         return -scorer.score(calib_gr1.apply(calib, x))
 

@@ -56,8 +56,9 @@ def instances(idx, ts, wh=WH):
     for t, im in zip(range(max(ts) + 1), imageio.get_reader(raw_dir(idx) / "ext1.mp4")):
         if t in ts:
             im = cv2.resize(im, wh, interpolation=cv2.INTER_AREA)
+            min_px = MIN_PX * (wh[0] * wh[1]) / (WH[0] * WH[1])
             out[t] = [i["mask"] for i in sam3.segment_concepts(im, PHRASES, threshold=0.3)
-                      if i["score"] >= MIN_SCORE and i["mask"].sum() >= MIN_PX * wh[0] / WH[0]]
+                      if i["score"] >= MIN_SCORE and i["mask"].sum() >= min_px]
     return out
 
 
@@ -80,13 +81,17 @@ def score(emb, cam, yaw, inst, q, g):
     emb.set_gripper_yaw(yaw)
     ts = list(inst)
     rs = PosedRobot(emb, [(q[t], g[t]) for t in ts]).masks(c)
+    min_px = MIN_PX * (H * W) / (WH[0] * WH[1])
     per = {}
     for t, r in zip(ts, rs):
         ins = inst[t]
-        r = r if r.sum() >= MIN_PX else r & False
+        r = r if r.sum() >= min_px else r & False
         if not ins and not r.any():
             continue
         m = pick(ins, r)
+        if not m.any() and ins:
+            # Render missed or had <TOUCH overlap with real robot: score against real robot union instead of (0, 0) / half-union.
+            m = np.any(ins, 0)
         per[t] = (int((m & r).sum()), int((m | r).sum()))
     return per
 

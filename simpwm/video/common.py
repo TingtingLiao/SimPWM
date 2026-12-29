@@ -67,5 +67,7 @@ def caption(scene: str, task: str, subject: str) -> str:
 
 
 def caption_task(text: str) -> str:
-    """The task instruction inside a caption written by `caption`."""
+    """The task instruction inside a caption written by `caption` (empty string when absent)."""
+    if "performs the task: " not in text:
+        return ""
     return text.split("performs the task: ")[-1].split(". Realistic")[0]

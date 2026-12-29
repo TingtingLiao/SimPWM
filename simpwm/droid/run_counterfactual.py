@@ -153,10 +153,11 @@ def counterfactual_edit(cond, out_dir, actions_dir):
 
     def edit(idx, ep):
         if cond.startswith("freeze"):
-            F = EVAL_CLIP - int(cond[len("freeze"):])
-            # ep keeps the recorded inputs (scene construction); the frozen ones drive only the rollout
             q, g = ep["arm_q"].copy(), ep["grip"].copy()
-            q[F:], g[F:] = q[F - 1], g[F - 1]
+            F = min(max(1, EVAL_CLIP - int(cond[len("freeze"):])), len(q))
+            # ep keeps the recorded inputs (scene construction); the frozen ones drive only the rollout
+            if F < len(q):
+                q[F:], g[F:] = q[F - 1], g[F - 1]
             pipeline.ROLLOUT_ACTIONS = (q, g)
             d = Path(out_dir) / "actions"
             d.mkdir(parents=True, exist_ok=True)

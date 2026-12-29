@@ -60,7 +60,9 @@ def load(real_dir, idx, T, every):
     z = np.load(Path(real_dir) / f"{idx}.npz")
     inst = {int(t): [] for t in range(0, T, every)}
     for t, m in zip(z["inst_t"], z["inst"]):
-        inst[int(t)].append(m)
+        ti = int(t)
+        if ti in inst:
+            inst[ti].append(m)
     dyn = np.unpackbits(z["dyn"], axis=-1)[..., :WH[0]].astype(bool)[:T - 1]
     return inst, dyn, int(z["n_targets"])
 

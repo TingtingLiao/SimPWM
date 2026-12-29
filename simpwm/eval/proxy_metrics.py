@@ -163,8 +163,14 @@ def summary(out, metrics_dir, rows, ids, grasp_name=GRASP_NAME):
                     counts={k: sum(g["grasp"] == k for g in dec)
                             for k in ("same", "none", "diff", "nested", "miss", "fp")})
 
-    m = {v: {r["idx"]: r for f in glob.glob(str(Path(metrics_dir) / f"{v}_*.jsonl")) for r in map(json.loads, open(f))}
-         for v in rows}
+    # Assign each <name>_*.jsonl file to the longest matching row prefix to prevent prefix collisions (e.g. rgb vs rgb_v2).
+    m = {v: {} for v in rows}
+    row_order = sorted(rows, key=len, reverse=True)
+    for f in sorted(Path(metrics_dir).glob("*.jsonl")):
+        matched = next((v for v in row_order if f.name.startswith(f"{v}_")), None)
+        if matched is not None:
+            for r in map(json.loads, open(f)):
+                m[matched][r["idx"]] = r
     g = {v: {i: _load(episode_dir(run, i) / grasp_name) for i in ids} for v, run in rows.items()}
     common = [i for i in ids if all(i in m[v] and g[v][i] for v in rows)]
     res = dict(n_common=len(common), variants={})

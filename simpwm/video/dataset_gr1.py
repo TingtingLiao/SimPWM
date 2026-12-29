@@ -18,7 +18,7 @@ import json
 import os
 from pathlib import Path
 
-from simpwm.video.common import parser, read_jsonl, write_jsonl
+from simpwm.video.common import link, parser, read_jsonl, write_jsonl
 
 MAX_ITEMS = {"train": 3000, "val": 4}
 MIN_IOU = 0.6
@@ -41,9 +41,7 @@ def build(mode, px, out, items, max_items=None, min_iou=MIN_IOU, exclude=()):
         if mode != "eval" and not (info["arm_iou"] is not None and info["arm_iou"] > min_iou):
             continue
         for sub, src, ext in LINKS:
-            dst = out / sub / f"{idx}.{ext}"
-            if not dst.exists():
-                os.symlink(d / src, dst)
+            link(d / src, out / sub / f"{idx}.{ext}")
         rows.append(dict(caption=info["caption"], video=f"videos/{idx}.mp4", reference_video=f"refs/{idx}.mp4",
                          idx=idx))
         ious.append(info["arm_iou"])
@@ -65,8 +63,8 @@ def main():
     p.add_argument("--exclude", type=Path, help="val: dataset whose episodes are skipped (the training set)")
     a = p.parse_args()
     exclude = {r["idx"] for r in read_jsonl(a.exclude / "dataset.jsonl")} if a.exclude else set()
-    build(a.mode, a.px, a.out, json.loads(a.items.read_text()), a.max_items or MAX_ITEMS.get(a.mode), a.min_iou,
-          exclude)
+    max_items = MAX_ITEMS.get(a.mode) if a.max_items is None else a.max_items
+    build(a.mode, a.px, a.out, json.loads(a.items.read_text()), max_items, a.min_iou, exclude)
 
 
 if __name__ == "__main__":

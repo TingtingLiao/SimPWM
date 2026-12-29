@@ -78,6 +78,7 @@ def compare(proxy_frames, tracked, robot_id="robot"):
     res = {}
     for oid, tr in tracked.items():
         ious, base, cerr, cerr_base = [], [], [], []
+        cerr_last = cerr_base_last = None
         for t in range(T):
             cat = proxy_frames[t][1]
             pm = raster.is_robot(cat) if oid == robot_id else cat == raster.C_OBJ0 + oid
@@ -86,18 +87,29 @@ def compare(proxy_frames, tracked, robot_id="robot"):
                 base.append(_iou(tr[0], tr[t]))
                 c1, c2, c0 = centroid(pm), centroid(tr[t]), centroid(tr[0])
                 if c1 is not None and c2 is not None:
-                    cerr.append(float(np.linalg.norm(c1 - c2)))
+                    d_c = float(np.linalg.norm(c1 - c2))
+                    cerr.append(d_c)
+                    if t == T - 1:
+                        cerr_last = d_c
                 if c0 is not None and c2 is not None:
-                    cerr_base.append(float(np.linalg.norm(c0 - c2)))
+                    d_b = float(np.linalg.norm(c0 - c2))
+                    cerr_base.append(d_b)
+                    if t == T - 1:
+                        cerr_base_last = d_b
         # motion: how far the tracked object actually moved (px), to separate moved vs. static objects
         cs = [centroid(tr[t]) for t in range(T)]
         cs = [c for c in cs if c is not None]
         moved = float(max(np.linalg.norm(c - cs[0]) for c in cs)) if cs else 0.0
-        r = dict(iou=float(np.nanmean(ious)), iou_last=float(ious[-1]), iou_curve=[round(x, 3) for x in ious])
+        fin_i = [x for x in ious if np.isfinite(x)]
+        fin_b = [x for x in base if np.isfinite(x)]
+        r = dict(iou=float(np.mean(fin_i)) if fin_i else None,
+                 iou_last=float(ious[-1]) if (ious and np.isfinite(ious[-1])) else None,
+                 iou_curve=[round(x, 3) if np.isfinite(x) else None for x in ious])
         if oid != robot_id:
-            r.update(iou_static=float(np.nanmean(base)), iou_static_last=float(base[-1]),
-                     cen_err_px=float(np.mean(cerr)) if cerr else None, cen_err_last_px=cerr[-1] if cerr else None,
+            r.update(iou_static=float(np.mean(fin_b)) if fin_b else None,
+                     iou_static_last=float(base[-1]) if (base and np.isfinite(base[-1])) else None,
+                     cen_err_px=float(np.mean(cerr)) if cerr else None, cen_err_last_px=cerr_last,
                      cen_err_static_px=float(np.mean(cerr_base)) if cerr_base else None,
-                     cen_err_static_last_px=cerr_base[-1] if cerr_base else None, moved_px=moved)
+                     cen_err_static_last_px=cerr_base_last, moved_px=moved)
         res[str(oid)] = r
     return res

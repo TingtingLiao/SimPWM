@@ -40,6 +40,7 @@ from simpwm.droid import data, setup_calib
 from simpwm.eval import tracks as evaluate
 from simpwm.sim import camera_calib, init_state, pipeline, scale
 from simpwm.sim import render as raster
+from simpwm.sim.engine import CARRIED_CONTACT
 
 CAT_PAL = np.array([[70, 70, 70], [150, 120, 80], [230, 230, 230], [255, 160, 0], [255, 0, 0]] +
                    [[int(c) for c in np.array(colorsys.hsv_to_rgb(h, 0.8, 1.0)) * 255]
@@ -100,7 +101,7 @@ def label_held(res):
     """Keep only the robot and the objects the effector actually held as labels in the proxy frames (in place); the
     support and the other objects stay in the depth map but are labelled background (they are already in the first
     frame). Returns the ids of the held objects."""
-    held = sorted({int(k) for s in res["states"] for k, v in s["contacts"].items() if v >= 1.0})
+    held = sorted({int(k) for s in res["states"] for k, v in s["contacts"].items() if v >= CARRIED_CONTACT})
 
     def shown(cat):
         obj = cat >= raster.C_OBJ0
@@ -123,38 +124,42 @@ def run(idx, out_dir, others, ok, camera_dir=None, ref_size=None, clip_frames=97
     edit(idx, ep) -> ep: optional change of the loaded episode (droid/run_counterfactual.py).
     """
     ep = data.load(ok[idx])
-    if edit is not None:
-        ep = edit(idx, ep)
-    if clip_only:
-        T0 = len(ep["frames"])
-        cut = lambda v: v[:clip_frames] if isinstance(v, np.ndarray) and len(v) == T0 else v  # noqa: E731
-        ep = {k: ({kk: cut(vv) for kk, vv in v.items()} if k == "meta" else cut(v)) for k, v in ep.items()}
-    out = Path(out_dir) / f"droid_{idx:05d}"
-    out.mkdir(parents=True, exist_ok=True)
-    emb = Embodiment("franka_robotiq")
-    cam, cal = _camera(idx, ep, emb, others, ok, camera_dir)
-    print("camera calibration:", {k: v for k, v in cal.items() if k != "x"}, flush=True)
-    soft_px = ()
-    vf = Path(vlm_dir) / f"{idx}.json"
-    if config.cfg.soft_objects and vf.exists():  # closing points the VLM named deformable (perception/vlm_objects.py)
-        soft_px = [tuple(g["px"]) for g in json.loads(vf.read_text())["grasps"] if pipeline.is_soft(g["phrase"])]
-        if config.cfg.hires:  # the VLM closing points are 320x180 pixels
-            soft_px = [(int(round(u * scale.s())), int(round(v * scale.s()))) for u, v in soft_px]
-    # the first clip_frames recorded steps (native 15 fps, no resampling) are also rendered with the camera at the raw
-    # recording resolution: the LTX control videos
-    ref_t = hires = None
-    if ref_size:
-        ref_t = np.minimum(np.arange(clip_frames), len(ep["frames"]) - 1)
-        hires = (cam.scaled(*RAW_HW), set(ref_t.tolist()))
-    frame0_hi = hires_info = None
-    if config.cfg.hires:  # full-resolution first frame: SAM 3, object colours / textures, RGB proxy background
-        if hires is None:
-            raise RuntimeError("--hires needs --ref-size (the full-resolution proxy render)")
-        from simpwm.video.dataset import raw_first_frame
+    prev_rollout_actions = pipeline.ROLLOUT_ACTIONS
+    try:
+        if edit is not None:
+            ep = edit(idx, ep)
+        if clip_only:
+            T0 = len(ep["frames"])
+            cut = lambda v: v[:clip_frames] if isinstance(v, np.ndarray) and len(v) == T0 else v  # noqa: E731
+            ep = {k: ({kk: cut(vv) for kk, vv in v.items()} if k == "meta" else cut(v)) for k, v in ep.items()}
+        out = Path(out_dir) / f"droid_{idx:05d}"
+        out.mkdir(parents=True, exist_ok=True)
+        emb = Embodiment("franka_robotiq")
+        cam, cal = _camera(idx, ep, emb, others, ok, camera_dir)
+        print("camera calibration:", {k: v for k, v in cal.items() if k != "x"}, flush=True)
+        soft_px = ()
+        vf = Path(vlm_dir) / f"{idx}.json"
+        if config.cfg.soft_objects and vf.exists():  # closing points the VLM named deformable (perception/vlm_objects.py)
+            soft_px = [tuple(g["px"]) for g in json.loads(vf.read_text())["grasps"] if pipeline.is_soft(g["phrase"])]
+            if config.cfg.hires:  # the VLM closing points are 320x180 pixels
+                soft_px = [(int(round(u * scale.s())), int(round(v * scale.s()))) for u, v in soft_px]
+        # the first clip_frames recorded steps (native 15 fps, no resampling) are also rendered with the camera at the raw
+        # recording resolution: the LTX control videos
+        ref_t = hires = None
+        if ref_size:
+            ref_t = np.minimum(np.arange(clip_frames), len(ep["frames"]) - 1)
+            hires = (cam.scaled(*RAW_HW), set(ref_t.tolist()))
+        frame0_hi = hires_info = None
+        if config.cfg.hires:  # full-resolution first frame: SAM 3, object colours / textures, RGB proxy background
+            if hires is None:
+                raise RuntimeError("--hires needs --ref-size (the full-resolution proxy render)")
+            from simpwm.video.dataset import raw_first_frame
 
-        frame0_hi, hires_info = raw_first_frame(idx, ep)
-    res = pipeline.generate(ep["frames"][0], ep["arm_q"], ep["grip"], cam, emb, ep["fps"], refine_cam=False,
-                            soft_px=soft_px, hires=hires, frame0_hi=frame0_hi)
+            frame0_hi, hires_info = raw_first_frame(idx, ep)
+        res = pipeline.generate(ep["frames"][0], ep["arm_q"], ep["grip"], cam, emb, ep["fps"], refine_cam=False,
+                                soft_px=soft_px, hires=hires, frame0_hi=frame0_hi)
+    finally:
+        pipeline.ROLLOUT_ACTIONS = prev_rollout_actions
     if hires_info is not None:
         res["info"]["hires"] = dict(res["info"].get("hires", {}), **hires_info)
     res["info"]["camera_calibration"] = cal
@@ -163,7 +168,7 @@ def run(idx, out_dir, others, ok, camera_dir=None, ref_size=None, clip_frames=97
     tracked = evaluate.track(ep["frames"], m0) if m0 and not clip_only else {}
     metrics = evaluate.compare(res["frames"], tracked)
     # tracking reliability and proxy/real disagreement, so a lost track is not counted as a proxy error
-    held_ids = {int(k) for s in res["states"] for k, v in s["contacts"].items() if v >= 1.0}
+    held_ids = {int(k) for s in res["states"] for k, v in s["contacts"].items() if v >= CARRIED_CONTACT}
     for k, r in metrics.items():
         sc = getattr(evaluate.track, "scores", {}).get(int(k)) if tracked else None
         if sc is not None:

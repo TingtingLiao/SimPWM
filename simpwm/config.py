@@ -63,8 +63,8 @@ def use(dataset: str) -> SimConfig:
 def update(**kw) -> SimConfig:
     """Override fields of the current configuration (kept across `use` calls)."""
     global cfg
-    _overrides.update(kw)
     cfg = replace(cfg, **kw)
+    _overrides.update(kw)
     return cfg
 
 

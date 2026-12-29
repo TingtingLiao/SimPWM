@@ -76,7 +76,10 @@ class GpuRaster:
             xn = Xd / torch.where(front, z, torch.ones_like(z))
             r2 = (xn ** 2).sum(-1, keepdim=True)
             r_max = float(cam._radial_table()[0][-1])  # beyond it the model folds back; those pixels are misses
-            Xd = torch.where(front & (r2 <= r_max ** 2), Xd * (1 + k1 * r2 + k2 * r2 * r2), Xd)
+            r2_max = r_max ** 2
+            s_max = max(1.0, 1.0 + k1 * r2_max + k2 * r2_max * r2_max)
+            Xd = torch.where(front & (r2 <= r2_max), Xd * (1 + k1 * r2 + k2 * r2 * r2),
+                             torch.where(front, Xd * s_max, Xd))
         K = cam.K
         U = Xd[..., 0:1] * K[0, 0] + K[0, 2] * z  # u * z
         V_ = Xd[..., 1:2] * K[1, 1] + K[1, 2] * z

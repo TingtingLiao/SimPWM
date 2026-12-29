@@ -384,7 +384,8 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
         if not (0.05 < zc < 3.0):
             continue
         zo = depth[m] - np.median(depth[ys[foot], xs[foot]]) + zc
-        zo = np.minimum(zo, zpl[m])  # nothing below the support
+        zo = np.where(zpl[m] > 0.05, np.minimum(zo, zpl[m]), zo)  # nothing below the support (ignore rays above horizon)
+        zo = np.maximum(zo, 0.05)
         dm = np.zeros((H, W), np.float32)
         dm[m] = zo
         vis = cam.unproject(dm)[m]
@@ -428,5 +429,5 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
     if verbose:
         print("init:", info, flush=True)
     dbg = dict(rmask=rmask, rend=rend, depth=depth, height=h, used=used, obj_masks=obj_masks, support=sup_mask,
-               holes=holes.astype(bool))
+               holes=holes.astype(bool), hole_mask=(rmask | used))
     return objs, background, info, dbg

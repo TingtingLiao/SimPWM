@@ -28,8 +28,11 @@ def real_grasps(grip):
             while t < len(g) and g[t] > CLOSE:
                 t += 1
             q = g[s:t]
-            if len(q) >= 3 and np.median(q[1:]) < EMPTY:
-                segs.append((s, t - 1, s + int(np.argmax(q >= q.max() - TOL))))
+            if len(q) >= 3:
+                k_stall = int(np.argmax(q >= q.max() - TOL))
+                # Reject clip-truncated closures still ramping at the end (no held frames after peak) and slow empty closures.
+                if (t < len(g) or k_stall < len(q) - 1) and np.median(q[k_stall:]) < EMPTY:
+                    segs.append((s, t - 1, s + k_stall))
         t += 1
     return segs
 

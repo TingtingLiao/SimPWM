@@ -170,8 +170,9 @@ def robot_instances(img):
     from simpwm.eval import arm_iou
     from simpwm.perception import sam3
 
+    min_px = arm_iou.MIN_PX * (img.shape[0] * img.shape[1]) / (arm_iou.WH[0] * arm_iou.WH[1])
     return [i["mask"] for i in sam3.segment_concepts(img, arm_iou.PHRASES, threshold=0.3)
-            if i["score"] >= arm_iou.MIN_SCORE and i["mask"].sum() >= arm_iou.MIN_PX]
+            if i["score"] >= arm_iou.MIN_SCORE and i["mask"].sum() >= min_px]
 
 
 def renders(b, idx, steps):
@@ -241,9 +242,13 @@ def traj_score(pred, gt):
     k = ta.select_farthest_traj_index(g, ig)
     try:
         raw = float(ta.NDTW(p, g, ip, ig, k))
+        norm = float(np.clip(raw / 40.8540, 0, 1))
     except ZeroDivisionError:
-        raw = float("inf")
-    return raw, float(np.clip(raw / 40.8540, 0, 1))
+        raw = None
+        valid_g = g[ig == 1, k]
+        path_len = float(np.linalg.norm(np.diff(valid_g, axis=0), axis=1).sum()) if len(valid_g) >= 2 else 0.0
+        norm = 1.0 if path_len > 0 else None
+    return raw, norm
 
 
 def i3d_features(frames):
@@ -287,20 +292,35 @@ def frechet(a, b):
 
 
 # ----------------------------------------------------------------------------------------------- Physics-IQ
-def motion_masks(frames, threshold=10):
-    """Physics-IQ's binary_mask_generator.generate_mask on in-memory RGB frames (first mask empty)."""
-    out, avg = [], None
+def motion_masks(frames, threshold=10, keep=None):
+    """Physics-IQ's binary_mask_generator.generate_mask on in-memory RGB frames (first mask empty).
+    When `keep` (T, H, W) bool is given, masked-out pixels (e.g. robot) do not corrupt the running background average,
+    preventing artificial robot-wake motion when the robot moves away."""
+    out, avg, seen = [], None, None
     k = np.ones((5, 5), np.uint8)
-    for f in frames:
+    for t, f in enumerate(frames):
         g = cv2.GaussianBlur(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), (5, 5), 0)
+        kt = keep[t] if keep is not None else None
         if avg is None:
             avg = g.astype("float")
+            seen = kt.copy() if kt is not None else np.ones_like(g, bool)
             out.append(np.zeros_like(g, bool))
             continue
-        cv2.accumulateWeighted(g, avg, 0.3)
-        b = cv2.threshold(cv2.absdiff(g, cv2.convertScaleAbs(avg)), threshold, 255, cv2.THRESH_BINARY)[1]
+        if kt is None:
+            cv2.accumulateWeighted(g, avg, 0.3)
+            b = cv2.threshold(cv2.absdiff(g, cv2.convertScaleAbs(avg)), threshold, 255, cv2.THRESH_BINARY)[1]
+        else:
+            upd = kt & seen
+            first = kt & ~seen
+            avg = np.where(upd, 0.7 * avg + 0.3 * g, np.where(first, g.astype("float"), avg))
+            seen = seen | kt
+            diff = cv2.absdiff(g, cv2.convertScaleAbs(avg))
+            b = np.where(upd & (diff > threshold), 255, 0).astype(np.uint8)
         b = cv2.morphologyEx(cv2.morphologyEx(b, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
-        out.append(b > 127)
+        m_out = b > 127
+        if kt is not None:
+            m_out &= kt
+        out.append(m_out)
     return np.stack(out)
 
 
@@ -309,19 +329,22 @@ def physiq(gen, real, rob_gen, rob_real):
     m = _physiq()
     ts = sorted(gen)
     size = SIZE
+    dk = max(3, int(round(5 * size[0] / 320)) | 1)
+    kern = np.ones((dk, dk), np.uint8)
 
     def rob(r, t):
-        return cv2.dilate(cv2.resize(r[t].astype(np.uint8), size, interpolation=cv2.INTER_NEAREST),
-                          np.ones((5, 5), np.uint8)) > 0
+        return cv2.dilate(cv2.resize(r[t].astype(np.uint8), size, interpolation=cv2.INTER_NEAREST), kern) > 0
 
     keep = np.stack([~(rob(rob_gen, t) | rob(rob_real, t)) for t in ts])
-    g = np.stack([cv2.resize(gen[t], size, interpolation=cv2.INTER_AREA) for t in ts]) * keep[..., None]
-    r = np.stack([cv2.resize(real[t], size, interpolation=cv2.INTER_AREA) for t in ts]) * keep[..., None]
-    mg, mr = motion_masks(g) & keep, motion_masks(r) & keep
+    g = np.stack([cv2.resize(gen[t], size, interpolation=cv2.INTER_AREA) for t in ts])
+    r = np.stack([cv2.resize(real[t], size, interpolation=cv2.INTER_AREA) for t in ts])
+    mg, mr = motion_masks(g, keep=keep), motion_masks(r, keep=keep)
     st = float(np.mean(m.spatiotemporal_iou_per_frame(mr, mg)))
     sp = float(m.spatiotemporal_iou_per_frame(m.spatial_binary_masks(mr)[None], m.spatial_binary_masks(mg)[None])[0])
     ws = float(m.compute_weighted_spatial_iou(m.weighted_spatial_mask(mr), m.weighted_spatial_mask(mg)))
-    mse = float(np.mean(m.mse_per_frame(r.astype(np.float32) / 255, g.astype(np.float32) / 255)))
+    diff2 = ((r.astype(np.float32) - g.astype(np.float32)) / 255.0) ** 2
+    per_f = [float(diff2[i][keep[i]].mean()) for i in range(len(ts)) if keep[i].any()]
+    mse = float(np.mean(per_f)) if per_f else 0.0
     score = float(np.clip(100 * ((st + sp + ws) / 3 - mse), 0, 100))
     return dict(physiq=score, physiq_spatial_iou=sp, physiq_spatiotemporal_iou=st, physiq_weighted_spatial_iou=ws,
                 physiq_mse=mse)
@@ -345,8 +368,10 @@ def deform_targets(b, idx):
     cam, yaw = run_camera(json.loads((d / "info.json").read_text()), Hc, Wc)
     emb = Embodiment("franka_robotiq")
     emb.set_gripper_yaw(yaw)
-    tg, _ = grasp_iou.gt_targets(frames, cat, cam, emb, q, gr)
-    wins = [(ts, t1) for _, t1, ts in real_grasps(gr) if ts < T]
+    items, _ = grasp_iou.find_targets(frames, cat, cam, emb, q, gr)
+    items = [it for it in items if it["ts"] < T]
+    tg = [it["m0"] for it in items]
+    wins = [(it["ts"], it["s1"]) for it in items]
     return (tg, wins) if tg and wins else None
 
 
@@ -431,7 +456,7 @@ def real_stage(b, out, idx):
         tr = track_targets(fr, tg)
         extra = dict(tgt=np.packbits(np.stack([np.stack([tr[j][t] for t in steps]) for j in sorted(tr)]), axis=-1),
                      tgt0=np.packbits(np.stack(tg), axis=-1), tgt0_shape=np.array(np.stack(tg).shape),
-                     wins=np.array(wins))
+                     wins=np.array(wins), wins_paired=np.array(1))
     f.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(f, robot=np.packbits(np.stack([rob[t] for t in steps]), axis=-1), traj=traj, i3d=feat,
                         tgt_checked=np.array(1), **extra)
@@ -448,6 +473,7 @@ def load_real(out, idx):
         r["tgt"] = {j: dict(zip(STEPS, m)) for j, m in enumerate(unpack(z["tgt"], WH[0]))}
         r["tgt0"] = unpack(z["tgt0"], int(z["tgt0_shape"][-1]))
         r["wins"] = [tuple(w) for w in z["wins"]]
+        r["wins_paired"] = bool(int(z["wins_paired"])) if "wins_paired" in z else False
     return r
 
 
@@ -457,6 +483,7 @@ def gen_stage(b, out, name, gen_dir, stride, idx):
     assert all(t % stride == 0 for t in STEPS), "the protocol's steps must be frames of the generation"
     gen = read_steps(Path(gen_dir) / f"{idx}.mp4", STEPS, SIZE, stride)
     steps = sorted(gen)
+    assert steps == STEPS, f"episode {idx}: truncated generated video ({len(steps)}/{len(STEPS)} protocol steps)"
     rf = read_steps(b.real_path(idx), steps, SIZE)
     res = dict(idx=idx, steps=len(steps))
     res["psnr"], res["lpips"] = lpips_psnr(gen, rf)
@@ -472,13 +499,16 @@ def gen_stage(b, out, name, gen_dir, stride, idx):
     if "tgt" in real:  # deformation IoU
         tr = track_targets(gen, list(real["tgt0"]))
         ious = []
-        for ts, t1 in real["wins"]:
+        if real.get("wins_paired") and len(real["wins"]) == len(tr):
+            pairs = [(j, real["wins"][j]) for j in sorted(tr)]
+        else:
+            pairs = [(j, w) for w in real["wins"] for j in sorted(tr)]
+        for j, (ts, t1) in pairs:
             for t in steps:
                 if ts <= t <= t1:
-                    for j in tr:
-                        v = aligned_iou(tr[j][t] & ~rob[t], real["tgt"][j][t] & ~real["robot"][t])
-                        if v is not None:
-                            ious.append(v)
+                    v = aligned_iou(tr[j][t] & ~rob[t], real["tgt"][j][t] & ~real["robot"][t])
+                    if v is not None:
+                        ious.append(v)
         res["deform_iou"] = float(np.mean(ious)) if ious else None
     f.parent.mkdir(parents=True, exist_ok=True)
     if all(t in gen for t in FVD_STEPS):
@@ -507,8 +537,10 @@ def vlm_stage(b, out, name, gen_dir, stride, idx):
     norm = vj.normalize_metrics(parsed) if parsed else None
     iq = (norm or {}).get("Interaction_Quality", {}) if isinstance(norm, dict) else {}
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(dict(idx=idx, raw=raw, interact=iq.get("score_normalized", 0.0) if iq else 0.0,
-                                 interact_score=iq.get("score") if iq else None, parsed=parsed is not None)))
+    f.write_text(json.dumps(dict(idx=idx, raw=raw,
+                                 interact=iq.get("score_normalized") if (parsed is not None and iq) else None,
+                                 interact_score=iq.get("score") if (parsed is not None and iq) else None,
+                                 parsed=parsed is not None)))
 
 
 def export(gen_test_dir, out_dir, ids=None):
@@ -547,12 +579,14 @@ def summary(out, path, names):
     res = dict(n_common=len(common), rows={})
     keys = ["psnr", "lpips", "robot_iou", "traj", "traj_raw", "depth_l2", "physiq", "physiq_spatial_iou",
             "physiq_spatiotemporal_iou", "physiq_weighted_spatial_iou", "physiq_mse", "deform_iou"]
+    common_vlm = [i for i in common if all(i in vlm_rows[n] and vlm_rows[n][i].get("interact") is not None for n in names)]
+    common_fvd = [i for i in common if all((out / n / f"{i}_i3d.npy").exists() for n in names)]
     for n in names:
         r = {k: ci([rows[n][i].get(k) for i in common]) for k in keys}
-        r["interact"] = ci([vlm_rows[n][i]["interact"] for i in common if i in vlm_rows[n]])
+        r["interact"] = ci([vlm_rows[n][i]["interact"] for i in common_vlm])
         # FVD with a delete-a-group jackknife interval (20 groups of episodes): resampling with replacement duplicates
         # features and biases the Frechet distance upward, so a bootstrap interval would not cover the estimate
-        ids = [i for i in common if (out / n / f"{i}_i3d.npy").exists()]
+        ids = common_fvd
         if len(ids) > 20:
             g = np.stack([np.load(out / n / f"{i}_i3d.npy") for i in ids])
             rr = np.stack([load_real(out, i)["i3d"] for i in ids])

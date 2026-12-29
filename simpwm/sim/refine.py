@@ -36,7 +36,14 @@ def closure_windows(grip, thr, eps=0.01):
         t1 = t0
         while t1 + 4 < len(g) and g[t1 + 4] > g[t1] + eps:  # still closing over the next few steps
             t1 += 1
-        out.append((t0, min(t1 + 4, len(g) - 1)))
+        t2, peak = t1, float(g[t1])
+        for k in range(1, 5):
+            if t1 + k < len(g) and g[t1 + k] > thr and g[t1 + k] >= peak - 0.12:
+                t2 = t1 + k
+                peak = max(peak, float(g[t2]))
+            else:
+                break
+        out.append((t0, t2))
     return out
 
 

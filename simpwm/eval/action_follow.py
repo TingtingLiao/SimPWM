@@ -426,11 +426,14 @@ def vlm_steps(tc):
 def vlm_frames(src, stride, steps):
     """The frames at the recorded steps (frame round(step / stride): Ctrl-World's 5 Hz frames are steps 0, 3, ...),
     resized to 1280 wide keeping the native aspect (320x192 -> 1280x768, 640x480 -> 1280x960, 1280x704 / 720 as is)."""
-    got = read_indices(src, {int(round(t / stride)) for t in steps})
-    last = max(got)
+    want = [int(round(t / stride)) for t in steps]
+    got = read_indices(src, set(want))
+    missing = [k for k in want if k not in got]
+    if missing:
+        raise RuntimeError(f"{src}: frames {missing} missing (stride={stride})")
     out = []
-    for t in steps:
-        f = got.get(int(round(t / stride)), got[last])
+    for k in want:
+        f = got[k]
         h, w = f.shape[:2]
         out.append(f if w == 1280 else cv2.resize(f, (1280, int(round(h * 1280 / w))), interpolation=cv2.INTER_CUBIC))
     return out
@@ -458,9 +461,10 @@ def vlm_stage(ex, name, cond, gen_dir, stride, ids):
                        {"type": "text", "text": q}], 16)
         w = re.findall(r"[a-z]+", raw.lower())
         ans = w[0] if w else ""
+        parsed = ans in ("yes", "no")
         r = dict(idx=idx, row=name, cond=cond, t_close=tc, steps=steps, frame_size=list(frames[0].shape[:2]),
-                 object=objs[str(idx)]["object"], question=q, raw=raw, answer=ans, moved=ans == "yes",
-                 parsed=ans in ("yes", "no"), video=str(src))
+                 object=objs[str(idx)]["object"], question=q, raw=raw, answer=ans,
+                 moved=(ans == "yes") if parsed else None, parsed=parsed, video=str(src))
         f.write_text(json.dumps(r))
         print(name, cond, idx, repr(raw), flush=True)
 
@@ -503,8 +507,9 @@ def summary(ex):
 
     def rate(name, cond, judge="sam2"):
         d = ex.root / ("eval" if judge == "sam2" else "eval_vlm") / f"{name}_{cond}"
-        rs = {i: json.loads((d / f"{i}.json").read_text()) for i in ids if (d / f"{i}.json").exists()}
-        return (sum(r["moved"] for r in rs.values()) / len(rs) if rs else None), len(rs)
+        rs = {i: r for i in ids if (d / f"{i}.json").exists()
+              and (r := json.loads((d / f"{i}.json").read_text())).get("moved") is not None}
+        return (sum(bool(r["moved"]) for r in rs.values()) / len(rs) if rs else None), len(rs)
 
     out = dict(protocol=__doc__.split("ROOT layout:")[0].strip(), vlm_judge=dict(
         model=vlm.name(), decoding="greedy (do_sample=False)", question=VLM_Q, frames=(

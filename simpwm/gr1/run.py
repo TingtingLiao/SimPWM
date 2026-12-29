@@ -59,13 +59,23 @@ def splat(P, cam):
     """z-buffered 2x2 px splat of world points P (n, 3) into cam -> (H, W) index of the nearest point, -1 = none."""
     H, W = cam.H, cam.W
     uv, z = cam.project(P)
-    ok = np.nonzero((z > 0.05) & np.isfinite(uv).all(1))[0]
+    valid = (z > 0.05) & np.isfinite(P).all(1) & np.isfinite(uv).all(1)
+    if cam.dist != (0.0, 0.0):
+        # Reject points beyond the lens radial distortion's monotonic radius r_max so they cannot fold back into view.
+        T_cw = np.linalg.inv(cam.T_wc)
+        Xc = P @ T_cw[:3, :3].T + T_cw[:3, 3]
+        xn = Xc[:, :2] / np.maximum(Xc[:, 2:3], 1e-6)
+        r_max = float(cam._radial_table()[0][-1])
+        valid &= (xn[:, 0] ** 2 + xn[:, 1] ** 2) <= r_max ** 2
+    ok = np.nonzero(valid)[0]
     zb = np.full(H * W, np.inf)
     win = np.full(H * W, -1, np.int64)
+    u0 = np.floor(uv[ok, 0] - 0.5).astype(int)
+    v0 = np.floor(uv[ok, 1] - 0.5).astype(int)
     for du in (0, 1):
         for dv in (0, 1):
-            u = np.floor(uv[ok, 0] - 0.5 * du).astype(int) + du
-            v = np.floor(uv[ok, 1] - 0.5 * dv).astype(int) + dv
+            u = u0 + du
+            v = v0 + dv
             m = (u >= 0) & (u < W) & (v >= 0) & (v < H)
             idx, zz, pid = v[m] * W + u[m], z[ok][m], ok[m]
             order = np.argsort(-zz)  # far first: among duplicates the nearest is written last and wins
@@ -120,6 +130,8 @@ class Worker:
         fp = rm[0] & (rz[0] > 0)
         scale = float(np.median(rz[0][fp] / np.maximum(mono[fp], 1e-3))) if fp.sum() > 200 else 0.36
         P = cams[0].unproject(mono * scale).reshape(-1, 3)
+        if cams[0].dist != (0.0, 0.0):
+            P[~cams[0].valid_rays()] = np.nan
         col0 = frames[0].reshape(-1, 3)
         k = 2 * max(1, round(7 * HW[1] / 1280)) + 1
         foot0 = cv2.dilate(rm[0].astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)

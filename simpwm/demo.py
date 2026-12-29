@@ -59,7 +59,9 @@ def run(example, out, size="1280x704", frames=None):
     emb = Embodiment("franka_robotiq")
     emb.set_gripper_yaw(c["gripper_yaw"])
     T = len(ex["arm_q"])
-    steps = np.arange(min(frames or T, T))
+    if frames is not None and frames < 1:
+        raise ValueError(f"--frames must be >= 1, got {frames}")
+    steps = np.arange(min(frames, T) if frames is not None else T)
     init_state.STEREO = ex["stereo"]
     try:
         res = pipeline.generate(frame0, ex["arm_q"], ex["grip"], cam, emb, ex["fps"], refine_cam=False,
@@ -75,8 +77,12 @@ def run(example, out, size="1280x704", frames=None):
     W, H = (int(x) for x in size.split("x"))
     still = cv2.resize(first, (W, H), interpolation=cv2.INTER_AREA)
     rgb, depth = imageio.get_reader(out / "proxy_rgb.mp4"), imageio.get_reader(out / "proxy_depth.mp4")
-    imageio.mimwrite(out / "preview.mp4", [np.concatenate([still, a, b], 1)[::2, ::2] for a, b in zip(rgb, depth)],
-                     fps=ex["fps"], quality=8, macro_block_size=1)
+    try:
+        imageio.mimwrite(out / "preview.mp4", [np.concatenate([still, a, b], 1)[::2, ::2] for a, b in zip(rgb, depth)],
+                         fps=ex["fps"], quality=8, macro_block_size=1)
+    finally:
+        rgb.close()
+        depth.close()
     info = dict(res["info"], text=ex["text"], states=res["states"][::5], K=res["cam"].K.tolist(),
                 T_wc=res["cam"].T_wc.tolist(), dist=list(res["cam"].dist))
     (out / "info.json").write_text(json.dumps(info, indent=1, default=float))

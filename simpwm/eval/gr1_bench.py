@@ -221,9 +221,9 @@ def score(a):
 
 # ------------------------------------------------------------------ grids
 def crop(f):
-    """4:3 centre crop (640x480) of a frame resized to 800x480."""
+    """Protocol 4:3 crop (640x480) matching DreamDojo's FOV (ours_to_protocol)."""
     f = cv2.resize(f, (800, 480), interpolation=cv2.INTER_AREA) if f.shape[:2] != (480, 800) else f
-    return f[:, 80:720]
+    return ours_to_protocol(f[None])[0]
 
 
 def grids(a):

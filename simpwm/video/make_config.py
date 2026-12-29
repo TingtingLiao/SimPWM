@@ -76,14 +76,16 @@ def build(data_root, val_dir, out_dir, idxs, refs=("control",), ref_down=2, size
     return cfg
 
 
-def gr1(cfg):
-    """The GR1 training schedule on top of build(**GR1)."""
-    cfg["optimization"].update(steps=2000, learning_rate=2e-4, scheduler_type="linear", batch_size=1,
+def gr1(cfg, check_down=True):
+    """The GR1 training schedule on top of build(**GR1); preserves any caller-supplied steps/dims/fps."""
+    cfg["optimization"].setdefault("steps", 2000)
+    cfg["optimization"].update(learning_rate=2e-4, scheduler_type="linear", batch_size=1,
                                gradient_accumulation_steps=1)
     cfg["checkpoints"].update(interval=500, keep_last_n=2)
-    cfg["validation"].update(interval=500, skip_initial_validation=True, video_dims=[800, 480, 97], frame_rate=10.0)
-    assert all(c["downscale_factor"] == 1 for s in cfg["validation"]["samples"] for c in s["conditions"]
-               if c["type"] == "reference")
+    cfg["validation"].update(interval=500, skip_initial_validation=True)
+    if check_down:
+        assert all(c["downscale_factor"] == 1 for s in cfg["validation"]["samples"] for c in s["conditions"]
+                   if c["type"] == "reference")
     assert [c for c in cfg["training_strategy"]["video"]["conditions"]
             if c["type"] == "first_frame"][0]["probability"] == 0.9
     return cfg
@@ -106,7 +108,7 @@ def main():
     p.add_argument("--model", type=Path, default=MODEL, help="LTX-2 checkpoint (default %(default)s)")
     p.add_argument("--text-encoder", type=Path, default=GEMMA, help="Gemma text encoder (default %(default)s)")
     a = p.parse_args()
-    opts = dict(GR1) if a.preset == "gr1" else dict(refs=["control"], ref_down=2)
+    opts = dict(GR1, steps=2000) if a.preset == "gr1" else dict(refs=["control"], ref_down=2)
     if a.refs is not None:
         opts["refs"] = [] if a.refs == "none" else a.refs.split(",")
     for k in ("ref_down", "size", "clip_frames", "fps", "steps"):
@@ -114,7 +116,7 @@ def main():
             opts[k] = getattr(a, k)
     cfg = build(a.data_root, a.val_dir, a.output_dir, a.idxs, model=a.model, text_encoder=a.text_encoder, **opts)
     if a.preset == "gr1":
-        cfg = gr1(cfg)
+        cfg = gr1(cfg, check_down=(a.ref_down is None))
     Path(a.out_yaml).write_text(yaml.safe_dump(cfg, sort_keys=False, width=120))
     print("config ->", a.out_yaml, len(a.idxs), "validation samples")
 

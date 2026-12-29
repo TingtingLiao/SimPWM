@@ -71,7 +71,8 @@ def fit_episode(hs, c, cam_dir):
     ts = np.minimum(gr1_data.clip_ts(c["start"], 97)[::8], len(q_all) - 1)
     fr = gr1_data.read_frames(c["ep"], ts, gr1_data.WORK_HW)
     ts = [t for t in ts if t in fr]
-    qs = [q_all[min(t + calib.get("dt", 0), len(q_all) - 1)] for t in ts]
+    dt = int(calib.get("dt", 0))
+    qs = [q_all[min(max(t + dt, 0), len(q_all) - 1)] for t in ts]
     ins = []
     for t in ts:
         m = calib_gr1.robot_instances(fr[t])
@@ -79,8 +80,10 @@ def fit_episode(hs, c, cam_dir):
     s0 = hs.score(calib, qs, ins)
     lo = (H // 2, W // 2)
 
+    k1_0, k2_0 = calib["dist"]
+
     def f5(x):
-        if not (-0.6 < x[7] < 0.4 and -0.3 < x[8] < 0.3 and 0.5 < x[9] < 2.5 and 0.5 < x[10] < 2.5):
+        if not (-0.6 < k1_0 + x[7] < 0.4 and -0.3 < k2_0 + x[8] < 0.3 and 0.5 < x[9] < 2.5 and 0.5 < x[10] < 2.5):
             return 1.0
         return -hs.score(calib_gr1.apply(calib, x[:9]), qs, ins, x[9:11], hw=lo)
 
@@ -89,7 +92,7 @@ def fit_episode(hs, c, cam_dir):
     s5 = hs.score(calib_gr1.apply(calib, x5[:9]), qs, ins, x5[9:11])
 
     def f6(x):
-        if (not (-0.6 < x[7] < 0.4 and -0.3 < x[8] < 0.3 and 0.5 < x[9] < 2.5 and 0.5 < x[10] < 2.5)
+        if (not (-0.6 < k1_0 + x[7] < 0.4 and -0.3 < k2_0 + x[8] < 0.3 and 0.5 < x[9] < 2.5 and 0.5 < x[10] < 2.5)
                 or np.abs(x[11:]).max() > 0.12):
             return 1.0
         return -hs.score(calib_gr1.apply(calib, x[:9]), qs, ins, x[9:11], x[11:], hw=lo)

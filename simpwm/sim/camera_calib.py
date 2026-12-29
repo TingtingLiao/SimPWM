@@ -103,9 +103,12 @@ def _silhouette_cost(cam, masks, ks, scale, trunc):
     mask."""
     H, W = int(cam.H * scale), int(cam.W * scale)
     small = {k: cv2.resize(masks[k].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST).astype(bool) for k in ks}
-    dts = {k: _dt(small[k], trunc * scale) for k in ks}
+    valid = [k for k in ks if small[k].any()]
+    dts = {k: _dt(small[k], trunc * scale) for k in valid}
 
     def cost(x, robot):
+        if not valid:
+            return trunc * scale * 2
         c = apply(cam, x).scaled(H, W)
         # a distortion that folds inside the image (radius past its turning point) is not a lens: reject it
         inval = 1.0 - c.valid_rays().mean()
@@ -113,8 +116,10 @@ def _silhouette_cost(cam, masks, ks, scale, trunc):
             return trunc * scale * 2 * (1 + inval)
         tot = 0.0
         for k, r in zip(ks, robot.masks(c)):
+            if k not in dts:
+                continue
             tot += (dts[k][r].mean() + _dt(r, trunc * scale)[small[k]].mean()) if r.any() else trunc * scale * 2
-        return tot / len(ks)
+        return tot / len(valid)
 
     return cost
 
@@ -124,6 +129,10 @@ def refine(emb, ep, masks, cam, scale=0.5, trunc=12.0, yaws=None, coarse=False, 
     for each gripper mount yaw in `yaws` (None: keep the current one); the best yaw is set on emb. coarse=True starts
     from the `top` best points of a coarse grid (for a far-off initial camera). Returns (camera, report)."""
     ks = sorted(k for k in masks if masks[k].sum() >= sc.cnt(50))  # empty / tiny masks would make the cost NaN
+    if not ks:
+        ks = sorted(k for k in masks if masks[k].any())
+    if not ks:
+        return cam, dict(cost0=None, cost=None, x=[0.0] * n_params, gripper_yaw=None, dist=list(cam.dist), skipped=True)
     cost = _silhouette_cost(cam, masks, ks, scale, trunc)
     states = [(ep["arm_q"][k], ep["grip"][k]) for k in ks]
     best = None

@@ -169,23 +169,26 @@ def _drape(ob, o, R, plane):
     jaws are at least r above the support, else it hangs down to the support and the rest lies on it, where it is
     dragged towards the jaws only once taut (a rope on a table)."""
     n, d = plane[:3], plane[3]
-    H = max(float(o @ n + d), 0.0)
+    H_tcp = max(float(o @ n + d), 0.0)
     x, r = ob.drape[:, 0], ob.drape[:, 1]
     top = o + x[:, None] * R[:, 0][None]
+    top_h = top @ n + d
+    top = top + np.maximum(-top_h, 0.0)[:, None] * n[None]
+    H = np.maximum(top_h, 0.0)
     pts = top - np.minimum(r, H)[:, None] * n[None]
     lie = r > H
     if lie.any():
-        foot = top[lie] - H * n[None]
+        foot = top[lie] - H[lie, None] * n[None]
         q = ob.pts[lie] - foot
         q -= (q @ n)[:, None] * n[None]
-        if H < SOFT_SLIDE:
+        if H_tcp < SOFT_SLIDE:
             # jaws (nearly) on the support: the cloth is dragged as a sheet (wiping, sliding), every lying point moves
             # with the jaws in the support plane
             mv = o - ob.drape_o
             mv -= (mv @ n) * n
             pts[lie] = ob.pts[lie] + mv
         else:
-            L = r[lie] - H
+            L = r[lie] - H[lie]
             dist = np.linalg.norm(q, axis=1) + 1e-9
             pts[lie] = foot + q * np.minimum(1.0, L / dist)[:, None]
     ob.drape_o = o.copy()
@@ -204,6 +207,8 @@ class RuleEngine:
         self.hm = HeightMap(background.support_pts)
         self.max_open = max_open if max_open is not None else emb.cfg.get("max_open_m", 0.10)
         self.max_grip = 0.0
+        self._in_open = False
+        self._open_min = 0.0
         self.no_grasp_steps = frozenset()  # steps of empty closures (refine.empty_closure_steps): no grasp there
 
     def step(self, st: State, arm_q, grip):
@@ -211,8 +216,25 @@ class RuleEngine:
         emb.set_state(arm_q, grip)
         o, R, kp = effector_frame(emb)
         closing = grip > self.close_thr
-        self.max_grip = max(self.max_grip, grip) if closing else grip
-        opening = grip < self.max_grip - self.open_drop or grip < self.close_thr
+        if not closing:
+            self._in_open = False
+            self.max_grip = grip
+            opening = True
+        elif self._in_open:
+            if grip > self._open_min + 0.03:
+                # Re-closing after a partial release: reset peak so wider objects can be grasped.
+                self._in_open = False
+                self.max_grip = grip
+                opening = False
+            else:
+                self._open_min = min(self._open_min, grip)
+                opening = True
+        else:
+            self.max_grip = max(self.max_grip, grip)
+            opening = grip < self.max_grip - self.open_drop
+            if opening:
+                self._in_open = True
+                self._open_min = grip
         contacts = {}
         # at most one new grasp per step: the graspable object with the most points between the pads (objects that
         # fit between the open jaws are preferred; a wider one, a cloth or a lid edge, is pinched)
@@ -262,13 +284,16 @@ class RuleEngine:
         for ob in st.objects:
             if ob.attached or ob.pinned:
                 continue
-            others = [x.pts for x in st.objects if x is not ob]
+            others = [x.pts for x in st.objects if x is not ob and not x.attached]
             hm = self.hm.with_points(np.concatenate(others)) if others else self.hm
+            n, d = self.bg.plane[:3], self.bg.plane[3]
+            plane_z = -(ob.pts[:, :2] @ n[:2] + d) / max(n[2], 1e-6)
             if ob.drape is not None:  # a released soft object: every point falls on its own and settles where it lands
                 # cells without support (-inf) fall back to the support plane: a point beside the table must not fall
                 # forever
-                n, d = self.bg.plane[:3], self.bg.plane[3]
-                floor = np.maximum(hm.query(ob.pts[:, :2]), -(ob.pts[:, :2] @ n[:2] + d) / max(n[2], 1e-6))
+                h_q = hm.query(ob.pts[:, :2])
+                h_q = np.where(h_q > ob.pts[:, 2] + 0.03, -np.inf, h_q)
+                floor = np.maximum(h_q, plane_z)
                 gap = np.maximum(ob.pts[:, 2] - floor, 0.0)
                 if (gap > 0.004).any():
                     ob.vel[2] -= G * self.dt
@@ -276,11 +301,18 @@ class RuleEngine:
                 else:
                     ob.vel[:] = 0
                 continue
-            gap = (ob.pts[:, 2] - hm.query(ob.pts[:, :2])).min()
+            h_q = hm.query(ob.pts[:, :2])
+            # Ignore overhanging static/object geometry strictly above this object (>3 cm) and fall back to the
+            # support plane so objects released under shelves/faucets fall cleanly instead of teleporting upward.
+            h_q = np.where(h_q > ob.pts[:, 2] + 0.03, -np.inf, h_q)
+            floor = np.maximum(h_q, np.where(plane_z <= ob.pts[:, 2] + 0.03, plane_z, -np.inf))
+            gap = float((ob.pts[:, 2] - floor).min())
             if gap > 0.004 or ob.vel[2] < 0:
                 ob.vel[2] -= G * self.dt
                 dz = max(ob.vel[2] * self.dt, -gap)
+                if dz > 0.015:
+                    dz = 0.0
                 ob.pts = ob.pts + np.array([0, 0, dz])
-                if dz == -gap:
+                if dz >= -gap - 1e-9:
                     ob.vel[:] = 0
         return State(t=st.t + 1, arm_q=np.asarray(arm_q), grip=float(grip), objects=st.objects, contacts=contacts)

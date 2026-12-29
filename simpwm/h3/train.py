@@ -19,6 +19,7 @@ import glob
 import json
 import os
 import random
+import re
 import time
 from pathlib import Path
 
@@ -123,6 +124,7 @@ def main():
         names = names[:a.limit]
     else:  # never train silently on a partially encoded set
         assert len(names) == len(every), f"only {len(names)}/{len(every)} training samples encoded"
+    assert len(names) > 0, "no training samples found (check --data / --ids / --cache)"
     log(f"world={world} accum={a.accum} sp={a.sp} global_batch={world // a.sp * a.accum} train={len(names)} steps={a.steps} lr={a.lr} rank={a.rank}")
     model, mods = h3model.build(str(MODEL), mesh, lora_rank=a.rank, grad_ckpt=True, log=log)
     install_ckpt(model, a.act_offload == "on")
@@ -140,8 +142,10 @@ def main():
         p.requires_grad_(True)
     log(f"LoRA params {sum(p.numel() for p in params) / 1e6:.1f}M, mem {torch.cuda.memory_allocated() / 2**30:.1f}G")
     opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.999), weight_decay=0.01)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / a.warmup) * max(0.0, 1 - i / a.steps) if a.steps else 1.0)
-    done = sorted(int(os.path.basename(p)[9:14]) for p in glob.glob(os.path.join(a.out, "lora_step*.safetensors")))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda i: (min(1.0, (i + 1) / a.warmup) if a.warmup > 0 else 1.0) * max(0.0, 1 - i / a.steps) if a.steps else 1.0)
+    done = sorted(int(m.group(1)) for p in glob.glob(os.path.join(a.out, "lora_step*.safetensors"))
+                  if (m := re.search(r"lora_step(\d+)\.safetensors$", os.path.basename(p))))
     start = done[-1] if done else 0
     if start:
         h3model.load_lora(mods, os.path.join(a.out, f"lora_step{start:05d}.safetensors"))
@@ -192,13 +196,19 @@ def main():
         if rank == 0:
             with open(os.path.join(a.out, "train_log.jsonl"), "a") as fh:
                 fh.write(json.dumps(dict(step=step + 1, loss=st.item(), gnorm=float(gn), lr=sched.get_last_lr()[0], sec=el)) + "\n")
-        stop = (a.stop_at and step + 1 >= a.stop_at) or (a.max_steps_this_job and n_done >= a.max_steps_this_job) or \
-               (a.time_budget_h and (time.time() - tj + 1.5 * el / n_done) / 3600 > a.time_budget_h)
+        stop_local = bool((a.stop_at and step + 1 >= a.stop_at) or (a.max_steps_this_job and n_done >= a.max_steps_this_job) or
+                          (a.time_budget_h and (time.time() - tj + 1.5 * el / n_done) / 3600 > a.time_budget_h))
+        stop_t = torch.tensor([1 if stop_local else 0], device=dev)
+        dist.broadcast(stop_t, src=0)
+        stop = bool(stop_t.item())
         if (step + 1) % a.save_every == 0 or step + 1 == a.steps or stop:
             if rank == 0:
                 h3model.save_lora_ckpt(mods, os.path.join(a.out, f"lora_step{step + 1:05d}.safetensors"),
                                        dict(step=step + 1, rank=a.rank, lr=a.lr, world=world, accum=a.accum, sp=sp))
-                torch.save(opt.state_dict(), os.path.join(a.out, f"opt_step{step + 1:05d}.pt"))
+                opt_p = os.path.join(a.out, f"opt_step{step + 1:05d}.pt")
+                opt_tmp = opt_p + ".tmp"
+                torch.save(opt.state_dict(), opt_tmp)
+                os.replace(opt_tmp, opt_p)
                 log("saved", step + 1)
             dist.barrier()
         if stop:

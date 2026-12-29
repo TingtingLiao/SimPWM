@@ -24,7 +24,9 @@ from simpwm.h3.common import COND_T, MODEL, PIXEL_MEAN, PIXEL_STD, build_layout,
 
 def write_mp4(path, frames, fps):
     import imageio
-    imageio.mimwrite(path, frames, fps=fps, codec="libx264", quality=8, macro_block_size=1)
+    tmp = f"{path}.tmp.mp4"
+    imageio.mimwrite(tmp, frames, fps=fps, codec="libx264", quality=8, macro_block_size=1)
+    os.replace(tmp, path)
 
 
 @torch.no_grad()
@@ -94,14 +96,17 @@ def main():
     names = (open(a.names[1:]).read() if a.names.startswith("@") else a.names).replace(",", " ").split()
     for var in a.variant:
         vname, lora, pin = var.split(":")
+        assert pin in ("pin", "nopin"), f"invalid pin mode {pin!r} in variant {var!r} (expected 'pin' or 'nopin')"
         if lora == "none":
             h3model.set_lora(mods, False)
         else:
+            assert a.rank > 0 and mods, f"--rank must be > 0 to load LoRA checkpoint {lora!r}"
             h3model.set_lora(mods, True)
             h3model.load_lora(mods, lora)
         od = os.path.join(a.out, vname)
         os.makedirs(od, exist_ok=True)
-        todo = [n for n in names if not os.path.exists(os.path.join(od, f"{n}.mp4"))]
+        todo = [n for n in names if not (os.path.exists(os.path.join(od, f"{n}.mp4"))
+                                         and os.path.exists(os.path.join(od, f"{n}_15fps.mp4")))]
         dist.barrier()
         if not todo:
             continue

@@ -193,18 +193,21 @@ def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), en
     empty = refine_state.empty_closure_steps(grip) if config.cfg.empty_closures else frozenset()
     info["empty_closure_steps"] = len(empty)
     grasp_px = closing_points(arm_q, grip, cam, emb, skip=empty)
-    objs, bg, iinfo, dbg = init_state.build(frame0, emb, cam, arm_q[0], grip[0], phrases=phrases,
-                                            tcp_zmin=float(low[k, 2]), work_xy=low[k, :2],
-                                            grasp_px=grasp_px if grasp_props else ())
+    try:
+        objs, bg, iinfo, dbg = init_state.build(frame0, emb, cam, arm_q[0], grip[0], phrases=phrases,
+                                                tcp_zmin=float(low[k, 2]), work_xy=low[k, :2],
+                                                grasp_px=grasp_px if grasp_props else ())
+    finally:
+        if use_hi:
+            init_state.FRAME_HI = None
     info["init"] = iinfo
     tex = None  # full-resolution first frame, masks and points of the objects: textures of the hires renders
     if use_hi:
-        init_state.FRAME_HI = None
         hw = (hires[0].H, hires[0].W)
         masks_hi, msrc = hires_object_masks(dbg["obj_masks"], hw)
         dbg["obj_masks_hi"] = masks_hi
         raster.color_objects(objs, masks_hi, frame0_hi, hires[0])
-        bg.depth_hi, dsrc = hires_background_depth(bg.depth, dbg["holes"], masks_hi, hw, init_state.STEREO)
+        bg.depth_hi, dsrc = hires_background_depth(bg.depth, dbg["hole_mask"], masks_hi, hw, init_state.STEREO)
         info["hires"] = dict(first_frame_size=list(frame0_hi.shape[:2]), sim_frame_size=list(frame0.shape[:2]),
                              sam3_input_size=list(frame0_hi.shape[:2]) if config.cfg.sam3_proposals else None,
                              n_sam3_masks_fullres=len(init_state.HIRES_MASKS), object_masks=msrc,
@@ -223,7 +226,7 @@ def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), en
             # support; without pinning it would fall before the jaws close
             snapped = {r["obj"] for r in info["snap"] if r.get("applied")}
             for o in objs:
-                o.pinned = o.id in snapped
+                o.pinned = o.pinned or (o.id in snapped)
     if config.cfg.phantoms:
         only = None
         if config.cfg.phantom_two_pass:

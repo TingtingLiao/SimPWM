@@ -93,7 +93,10 @@ def calibrate_setup(key, members, ok, emb, cam0):
     if f.exists():
         c = json.loads(f.read_text())
         emb.set_gripper_yaw(c["gripper_yaw"])
-        cam = Camera(c["K"], c["T_wc"], cam0.H, cam0.W, c.get("dist", (0.0, 0.0)))
+        h_ref, w_ref = int(c.get("H", 180)), int(c.get("W", 320))
+        cam = Camera(c["K"], c["T_wc"], h_ref, w_ref, c.get("dist", (0.0, 0.0)))
+        if (h_ref, w_ref) != (cam0.H, cam0.W):
+            cam = cam.scaled(cam0.H, cam0.W)
         return cam, dict(c["report"], cached=True, setup=key)
     lock = CACHE / f"{key}.lock"
     try:  # one calibration per setup across workers
@@ -119,7 +122,9 @@ def calibrate_setup(key, members, ok, emb, cam0):
                 if a >= LOCK_STALE_S:
                     break
                 time.sleep(15)
-        lock.touch()  # stale (dead worker): take over
+        # Stale lock (dead worker): unlink and retry atomic O_EXCL acquisition so two waiters don't race.
+        lock.unlink(missing_ok=True)
+        return calibrate_setup(key, members, ok, emb, cam0)
     stop = threading.Event()
 
     def beat():  # heartbeat: keeps the lock fresh while this worker is alive
@@ -141,6 +146,8 @@ def _calibrate(key, members, ok, emb, cam0, f):
     from simpwm.droid import data
     from simpwm.sim import camera_calib
 
+    if not members:
+        return cam0, dict(skipped=True, reason="singleton_setup", setup=key, calib_episodes=[], n_frames=0)
     pick = [members[int(i)] for i in np.linspace(0, len(members) - 1, min(N_OTHER, len(members)))]
     frames, arm_q, grip = [], [], []
     for j in pick:
@@ -151,8 +158,11 @@ def _calibrate(key, members, ok, emb, cam0, f):
     cam, rep = camera_calib.calibrate_camera(frames, arm_q, grip, cam0, emb, n=len(frames))
     rep = {k: v for k, v in rep.items() if k not in ("x", "coarse_stage")}
     rep.update(setup=key, calib_episodes=[int(j) for j in pick], n_frames=int(len(frames)))
-    f.write_text(json.dumps(dict(K=cam.K.tolist(), T_wc=cam.T_wc.tolist(), dist=list(cam.dist),
-                                 gripper_yaw=rep.get("gripper_yaw", 90), report=rep), indent=1, default=float))
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(dict(K=cam.K.tolist(), T_wc=cam.T_wc.tolist(), H=int(cam.H), W=int(cam.W),
+                                   dist=list(cam.dist), gripper_yaw=rep.get("gripper_yaw", 90), report=rep),
+                              indent=1, default=float))
+    os.replace(tmp, f)
     return cam, dict(rep, cached=False)
 
 

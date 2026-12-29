@@ -56,10 +56,13 @@ def color_objects(objs, masks, frame0, cam):
     H, W = frame0.shape[:2]
     for ob, mk in zip(objs, masks):
         uv, z = cam.project(ob.pts)
-        u = np.clip(np.floor(uv[:, 0]).astype(int), 0, W - 1)
-        v = np.clip(np.floor(uv[:, 1]).astype(int), 0, H - 1)
+        u0 = np.floor(uv[:, 0]).astype(int)
+        v0 = np.floor(uv[:, 1]).astype(int)
+        inb = (z > 0) & (u0 >= 0) & (u0 < W) & (v0 >= 0) & (v0 < H)
+        u = np.clip(u0, 0, W - 1)
+        v = np.clip(v0, 0, H - 1)
         col = frame0[v, u].astype(np.float32) / 255
-        seen = (z > 0) & mk[v, u]
+        seen = inb & mk[v, u]
         if seen.sum() >= 3:
             col[~seen] = col[seen][cKDTree(ob.pts[seen]).query(ob.pts[~seen])[1]] if (~seen).any() else col[~seen]
             ob.rgb = col

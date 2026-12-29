@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from simpwm.video.common import parser
+from simpwm.video.common import link, parser
 
 CLIP_FRAMES = 97
 WORKERS = 16
@@ -27,6 +27,8 @@ def _slice(args):
     if dst.exists():
         return
     x = torch.load(src, weights_only=False)
+    n_lat = x["latents"].shape[1]
+    assert n_lat >= f, f"{src}: only {n_lat} latent frames < requested {f}"
     x["latents"] = x["latents"][:, :f].clone()
     x["num_frames"] = f
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -36,11 +38,11 @@ def _slice(args):
 
 
 def build(src, dst, clip_frames=CLIP_FRAMES, dirs=()):
+    assert (clip_frames - 1) % 8 == 0, f"clip_frames={clip_frames} must satisfy (N - 1) % 8 == 0"
     src, dst = Path(src).resolve(), Path(dst)
     f = (clip_frames - 1) // 8 + 1
     dst.mkdir(parents=True, exist_ok=True)
-    if not (dst / "conditions").exists():
-        (dst / "conditions").symlink_to((src / "conditions").resolve())
+    link((src / "conditions").resolve(), dst / "conditions")
     dirs = dirs or [d.name for d in src.iterdir() if d.is_dir() and d.name != "conditions"]
     rel = set.intersection(*[{p.relative_to(src / d) for p in (src / d).rglob("*.pt")} for d in [*dirs, "conditions"]])
     jobs = [(src / d / r, dst / d / r, f) for d in dirs for r in sorted(rel)]
