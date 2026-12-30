@@ -260,8 +260,8 @@ def _complete(vis, cam, mask, n_up, plane_d):
     return np.concatenate([vis, back, side[keep]])
 
 
-def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None, grasp_px=(), min_px=25,
-          max_extent=0.45, verbose=True):
+def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None, grasp_px=(), grasp_pts=(),
+          min_px=25, max_extent=0.45, verbose=True):
     """Initial scene state from the first frame (H, W, 3) uint8, the first robot state and the calibrated camera.
 
     phrases: extra SAM 3 concept prompts. tcp_zmin / work_xy: height / (x, y) of the lowest effector point over the
@@ -274,6 +274,13 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
     H, W = frame.shape[:2]
     rmask, rend = robot_mask(frame, emb, cam)
     depth, dinfo = metric_depth(frame, emb, cam, rmask)
+    is_stereo = (dinfo.get("source") == "stereo")
+    depth_raw = depth.copy()
+    if is_stereo and STEREO is not None:
+        st_lo = cv2.resize(STEREO.astype(np.float32), (W, H), interpolation=cv2.INTER_NEAREST)
+        stereo_ok = np.isfinite(st_lo) & (st_lo > 0.05) & (st_lo < 10.0)
+    else:
+        stereo_ok = np.zeros((H, W), bool)
     depth, plane, pinfo = support_and_correct(depth, cam, rmask, tcp_zmin)
     dinfo["support"] = pinfo
     P = cam.unproject(depth)
@@ -286,14 +293,23 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
     zpl = (tpl * cam.ray_z).reshape(H, W)  # z-depth of the support plane per pixel
     sup_mask, sup_info = support_mask(frame, cam, rmask, P, h, far, work_xy, d0)
     dinfo["support_mask"] = dict(sup_info, px=int(sup_mask.sum()))
-    # the support surface gets the exact ray / plane depth; refit the global depth correction on it
+    # Only pixels that actually lie near the support plane (inliers, excluding SAM2 spill onto walls/objects)
+    # take the exact plane depth; global affine refit is only for uncalibrated monocular depth, never metric stereo.
     sel = sup_mask & (zpl > 0.05) & (zpl < 3.0)
-    if sel.sum() > sc.cnt(200):
-        a, b = _inverse_depth_fit(depth, zpl, sel)
-        if a > 0:
-            depth = _apply_inverse_depth(depth, a, b)
-        depth = np.where(sel, zpl, depth).astype(np.float32)
-        h = cam.unproject(depth) @ n + d0
+    if is_stereo:
+        sel_in = sel & (np.abs(depth_raw - zpl) < 0.05)
+        depth = np.where(sel_in, zpl, depth_raw).astype(np.float32)
+        P = cam.unproject(depth)
+        h = P @ n + d0
+    else:
+        sel_in = sel & (np.abs(depth - zpl) < 0.25)
+        if sel_in.sum() > sc.cnt(200):
+            a, b = _inverse_depth_fit(depth, zpl, sel_in)
+            if 0.5 < a < 2.0 and abs(b) < 0.5:
+                depth = _apply_inverse_depth(depth, a, b)
+            depth = np.where(sel_in, zpl, depth).astype(np.float32)
+            P = cam.unproject(depth)
+            h = P @ n + d0
 
     # things resting on the support show up as holes inside its hull
     hull = np.zeros((H, W), np.uint8)
@@ -357,22 +373,24 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
     # action-conditioned proposals: wherever the effector closes, something is being grasped. They are claimed before
     # everything else (the detectors may have missed them): the smallest SAM 3 instance at the closing point, else
     # a SAM2 point prompt there
-    gcands = []
+    gcands, gpx = [], []
     for u, v in grasp_px:
         if not (0 <= u < W and 0 <= v < H) or rmask[v, u]:
             continue
         near = [m for m in sam3_masks if cv2.dilate(m.astype(np.uint8), np.ones((sc.k(9), sc.k(9))))[v, u]]
         if near:
             gcands.append(min(near, key=lambda m: m.sum()))
+            gpx.append((u, v))
             continue
         m = perception.segment(frame, points=[[u, v]], labels=[1])[0] & ~rmask
         if (m & ~spill)[v, u]:  # else the support mask swallowed the object: keep SAM's own mask
             m = m & ~spill
         if min_px <= m.sum() <= max(0.25 * sup_area, 0.05 * H * W) and m[v, u]:
             gcands.append(m)
+            gpx.append((u, v))
     n_grasp_props = len(gcands)
 
-    objs, obj_masks, used = [], [], np.zeros((H, W), bool)
+    objs, obj_masks, used, used_elev = [], [], np.zeros((H, W), bool), np.zeros((H, W), bool)
     for ci, m0 in enumerate(gcands + cands):
         m = m0 & ~used
         if m.sum() < min_px or m.sum() < 0.5 * m0.sum():  # mostly claimed already: duplicate proposal
@@ -381,28 +399,165 @@ def build(frame, emb, cam, arm_q, grip, phrases=(), tcp_zmin=None, work_xy=None,
         ys, xs = np.nonzero(m)
         foot = ys >= np.percentile(ys, 90)
         zc = np.median(zpl[ys[foot], xs[foot]])
+        med_foot_d = float(np.median(depth[ys[foot], xs[foot]]))
+        med_foot_h = float(np.median(h[ys[foot], xs[foot]]))
+        obj_stereo = is_stereo and (float(stereo_ok[m].mean()) >= 0.5)
+        if obj_stereo:
+            # Valid calibrated metric stereo depth: keep its exact 3D depth instead of teleporting it onto a single
+            # table plane (which breaks objects on trays, shelves, faucets, sinks, or partially occluded at their base).
+            zo = np.clip(depth[m], 0.05, 3.0)
+            dm = np.zeros((H, W), np.float32)
+            dm[m] = zo
+            vis = cam.unproject(dm)[m]
+            is_elev = (not (0.05 < zc < 3.0)) or (med_foot_h > 0.05)
+            max_e = 0.8 if ci < n_grasp_props else max_extent
+            if np.ptp(vis, 0).max() > max_e:
+                if ci < n_grasp_props:
+                    gu, gv = gpx[ci]
+                    gp = vis[np.argmin(np.abs(ys - gv) + np.abs(xs - gu))]
+                    keep = np.linalg.norm(vis - gp, axis=1) < 0.18
+                    if keep.sum() >= 3:
+                        m_loc = np.zeros((H, W), bool)
+                        m_loc[ys[keep], xs[keep]] = True
+                        vis_loc = vis[keep]
+                        if is_elev:
+                            ray = vis_loc - cam.T_wc[:3, 3]
+                            ray /= np.linalg.norm(ray, axis=1, keepdims=True) + 1e-9
+                            thick = float(np.clip(np.ptp(vis_loc[:, :2], 0).min(), 0.015, 0.05))
+                            full_loc = np.concatenate([vis_loc, vis_loc + thick * ray])
+                            used_elev |= m_loc
+                        else:
+                            full_loc = _complete(vis_loc, cam, m_loc, n, d0)
+                        used |= m_loc
+                        obj_masks.append(m_loc)
+                        sel = np.random.default_rng(len(objs)).choice(len(full_loc), min(sc.cnt(N_PTS), len(full_loc)), replace=False)
+                        rad = float(np.clip(0.9 * np.median(zo[keep]) / cam.K[0, 0], 0.002, 0.02))
+                        ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full_loc[sel], radius=rad,
+                                 pix=int(m_loc.sum()), pinned=is_elev)
+                        ob.stereo_valid = True
+                        objs.append(ob)
+                continue
+            if is_elev:
+                ray = vis - cam.T_wc[:3, 3]
+                ray /= np.linalg.norm(ray, axis=1, keepdims=True) + 1e-9
+                thick = float(np.clip(np.ptp(vis[:, :2], 0).min(), 0.015, THICK_MAX))
+                full = np.concatenate([vis, vis + thick * ray])
+                used_elev |= m
+            else:
+                full = _complete(vis, cam, m, n, d0)
+            used |= m
+            obj_masks.append(m)
+            sel = np.random.default_rng(len(objs)).choice(len(full), min(sc.cnt(N_PTS), len(full)), replace=False)
+            rad = float(np.clip(0.9 * np.median(zo) / cam.K[0, 0], 0.002, 0.02))
+            ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full[sel], radius=rad,
+                     pix=int(m.sum()), pinned=is_elev)
+            ob.stereo_valid = True
+            objs.append(ob)
+            continue
+        elevated = (not (0.05 < zc < 3.0)) or (med_foot_h > 0.12)
+        if ci < n_grasp_props and elevated:
+            # Elevated / off-table grasp target in monocular or stereo-blind border region: preserve depth locally.
+            dm = np.zeros((H, W), np.float32)
+            dm[m] = np.clip(depth[m], 0.05, 3.0)
+            vis = cam.unproject(dm)[m]
+            gu, gv = gpx[ci]
+            gp = vis[np.argmin(np.abs(ys - gv) + np.abs(xs - gu))]
+            keep = np.linalg.norm(vis - gp, axis=1) < 0.18
+            if keep.sum() >= 3:
+                m_loc = np.zeros((H, W), bool)
+                m_loc[ys[keep], xs[keep]] = True
+                vis_loc = vis[keep]
+                if 0.05 < float(np.median(depth[m_loc])) < 3.0 and np.ptp(vis_loc, 0).max() <= 0.50:
+                    ray = vis_loc - cam.T_wc[:3, 3]
+                    ray /= np.linalg.norm(ray, axis=1, keepdims=True) + 1e-9
+                    thick = float(np.clip(np.ptp(vis_loc[:, :2], 0).min(), 0.015, 0.05))
+                    full_loc = np.concatenate([vis_loc, vis_loc + thick * ray])
+                    used |= m_loc
+                    used_elev |= m_loc
+                    obj_masks.append(m_loc)
+                    sel = np.random.default_rng(len(objs)).choice(len(full_loc), min(sc.cnt(N_PTS), len(full_loc)), replace=False)
+                    rad = float(np.clip(0.9 * np.median(depth[m_loc]) / cam.K[0, 0], 0.002, 0.02))
+                    ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full_loc[sel], radius=rad,
+                             pix=int(m_loc.sum()), pinned=True)
+                    ob.stereo_valid = False
+                    objs.append(ob)
+            continue
         if not (0.05 < zc < 3.0):
             continue
-        zo = depth[m] - np.median(depth[ys[foot], xs[foot]]) + zc
+        zo = depth[m] - med_foot_d + zc
         zo = np.where(zpl[m] > 0.05, np.minimum(zo, zpl[m]), zo)  # nothing below the support (ignore rays above horizon)
         zo = np.maximum(zo, 0.05)
         dm = np.zeros((H, W), np.float32)
         dm[m] = zo
         vis = cam.unproject(dm)[m]
         if np.ptp(vis, 0).max() > (0.8 if ci < n_grasp_props else max_extent):  # shelf, wall, drawer front, ...
+            if ci < n_grasp_props:
+                # Grasp proposal merged with a large surface: keep the local 3D part around the grasp pixel.
+                gu, gv = gpx[ci]
+                gp = vis[np.argmin(np.abs(ys - gv) + np.abs(xs - gu))]
+                keep = np.linalg.norm(vis - gp, axis=1) < 0.16
+                if keep.sum() >= 3:
+                    m_loc = np.zeros((H, W), bool)
+                    m_loc[ys[keep], xs[keep]] = True
+                    vis_loc = vis[keep]
+                    used |= m_loc
+                    obj_masks.append(m_loc)
+                    full = _complete(vis_loc, cam, m_loc, n, d0)
+                    sel = np.random.default_rng(len(objs)).choice(len(full), min(sc.cnt(N_PTS), len(full)), replace=False)
+                    rad = float(np.clip(0.9 * np.median(zo[keep]) / cam.K[0, 0], 0.002, 0.02))
+                    ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full[sel], radius=rad, pix=int(m_loc.sum()))
+                    ob.stereo_valid = False
+                    objs.append(ob)
             continue
         used |= m
         obj_masks.append(m)
         full = _complete(vis, cam, m, n, d0)
         sel = np.random.default_rng(len(objs)).choice(len(full), min(sc.cnt(N_PTS), len(full)), replace=False)
         rad = float(np.clip(0.9 * np.median(zo) / cam.K[0, 0], 0.002, 0.02))  # ~ one pixel footprint
-        objs.append(Obj(id=len(objs), name=f"obj{len(objs)}", pts=full[sel], radius=rad, pix=int(m.sum())))
+        ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full[sel], radius=rad, pix=int(m.sum()))
+        ob.stereo_valid = False
+        objs.append(ob)
         depth = np.where(m, dm, depth)
+
+    # Local 3D surface-patch fallback for any grasp_px still uncovered by an object (e.g., SAM2 rejected a mask or
+    # missed a small/elevated object). When grasp_pts (3D closing TCPs) are provided on valid stereo, require the
+    # surface point to lie near the closing TCP so empty-air closures never spawn objects on distant walls.
+    for gi, (u, v) in enumerate(grasp_px):
+        if not (0 <= u < W and 0 <= v < H) or rmask[v, u] or used[v, u]:
+            continue
+        z0 = float(depth[v, u])
+        if not (0.05 < z0 < 3.0):
+            continue
+        p0 = P[v, u]
+        if gi < len(grasp_pts) and stereo_ok[v, u]:
+            max_patch_d = 0.14 if config.cfg.empty_closures else 0.10
+            if float(np.linalg.norm(p0 - np.asarray(grasp_pts[gi]))) > max_patch_d:
+                continue
+        if any(len(o.pts) and float(np.linalg.norm(o.pts - p0, axis=1).min()) < 0.05 for o in objs):
+            continue
+        if float(p0 @ n + d0) <= 0.015:
+            continue
+        d3 = np.linalg.norm(P - p0[None, None], axis=2)
+        m_loc = (d3 < 0.065) & ~rmask & ~used & (h > 0.010) & (depth > 0.05) & (depth < 3.0)
+        if int(m_loc.sum()) >= 8:
+            vis_loc = P[m_loc]
+            ray = vis_loc - cam.T_wc[:3, 3]
+            ray /= np.linalg.norm(ray, axis=1, keepdims=True) + 1e-9
+            full_loc = np.concatenate([vis_loc, vis_loc + 0.025 * ray])
+            used |= m_loc
+            used_elev |= m_loc
+            obj_masks.append(m_loc)
+            sel = np.random.default_rng(len(objs)).choice(len(full_loc), min(sc.cnt(N_PTS), len(full_loc)), replace=False)
+            rad = float(np.clip(0.9 * z0 / cam.K[0, 0], 0.002, 0.02))
+            ob = Obj(id=len(objs), name=f"obj{len(objs)}", pts=full_loc[sel], radius=rad,
+                     pix=int(m_loc.sum()), pinned=True)
+            ob.stereo_valid = bool(stereo_ok[v, u])
+            objs.append(ob)
 
     # static background: robot and objects removed, the support plane under objects, inpainting elsewhere
     hole = cv2.dilate((rmask | used).astype(np.uint8), np.ones((sc.k(5), sc.k(5))))
     bg = depth.copy()
-    on_plane = used & (zpl > 0) & (zpl < 3.0)
+    on_plane = (used & ~used_elev) & (zpl > 0) & (zpl < 3.0)
     scale = max(float(np.percentile(depth, 99)), 1e-3)
     inp = cv2.inpaint((np.clip(bg / scale, 0, 1) * 65535).astype(np.uint16), hole, sc.px(5),
                       cv2.INPAINT_TELEA).astype(np.float32) / 65535 * scale

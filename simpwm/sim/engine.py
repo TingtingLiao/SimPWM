@@ -14,6 +14,7 @@ Any engine with the same constructor and `step` can replace it (pipeline.generat
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from simpwm import config
 from simpwm.core.state import State
@@ -207,6 +208,12 @@ class RuleEngine:
         self.hm = HeightMap(background.support_pts)
         self.max_open = max_open if max_open is not None else emb.cfg.get("max_open_m", 0.10)
         self.max_grip = 0.0
+        self._g_eff = 0.0
+        self._attach_grip = 0.0
+        self._open_zero_steps = 0
+        self._full_shut_steps = 0
+        self._stall_steps = 0
+        self._prev_grip = 0.0
         self._in_open = False
         self._open_min = 0.0
         self.no_grasp_steps = frozenset()  # steps of empty closures (refine.empty_closure_steps): no grasp there
@@ -215,6 +222,23 @@ class RuleEngine:
         emb = self.emb
         emb.set_state(arm_q, grip)
         o, R, kp = effector_frame(emb)
+        # Physical opening dynamics: measured grip_obs already reflects Robotiq actuator lag (no extra software lag);
+        # commanded grip_cmd leads the physical jaws by ~0.15s (~2 frames at 15 Hz).
+        if grip < self.close_thr:
+            self._open_zero_steps += 1
+        else:
+            self._open_zero_steps = 0
+        if grip >= 0.989:
+            self._full_shut_steps += 1
+        else:
+            self._full_shut_steps = 0
+        if grip >= self._g_eff or config.cfg.empty_closures:
+            self._g_eff = float(grip)
+        elif self._open_zero_steps >= 2:
+            self._g_eff = float(grip)
+        else:
+            alpha = min(1.0, self.dt / 0.15)
+            self._g_eff = self._g_eff + alpha * (float(grip) - self._g_eff)
         closing = grip > self.close_thr
         if not closing:
             self._in_open = False
@@ -235,12 +259,35 @@ class RuleEngine:
             if opening:
                 self._in_open = True
                 self._open_min = grip
+        any_attached = any(x.attached for x in st.objects)
+        flush_shut_now = config.cfg.empty_closures and (self._full_shut_steps >= 2)
+        if any_attached:
+            self._attach_grip = max(self._attach_grip, float(grip))
+            # Release once effective closure drops below wide-open threshold (<0.30 / attach_grip-0.18) or 2 zero
+            # frames: measured grip_obs uses zero extra software lag (high post_release_stay), commanded grip_cmd
+            # uses 0.15s actuator lag.
+            rel_thr = max(self.close_thr, min(0.30, self._attach_grip - 0.18))
+            soft_held = any(x.soft for x in st.objects if x.attached)
+            flush_shut = config.cfg.empty_closures and (self._full_shut_steps >= (3 if soft_held else 2))
+            release = ((self._g_eff < rel_thr) or (self._open_zero_steps >= 2)
+                       or (st.t + 1 in self.no_grasp_steps) or flush_shut)
+        else:
+            release = False
+        # Require jaws to have closed enough to actually pinch (grip >= 0.28, or stalled >= 2 frames above close_thr
+        # for wide objects) so descending open jaws at grip=0.15 never snag passing neighboring objects.
+        if closing and not opening and abs(float(grip) - self._prev_grip) < 0.015:
+            self._stall_steps += 1
+        else:
+            self._stall_steps = 0
+        self._prev_grip = float(grip)
+        pinch_ready = (grip >= 0.28) or (self._stall_steps >= 2)
         contacts = {}
-        # at most one new grasp per step: the graspable object with the most points between the pads (objects that
-        # fit between the open jaws are preferred; a wider one, a cloth or a lid edge, is pinched)
+        # at most one primary grasp per step: objects fitting between the open jaws are preferred; a wider one
+        # (cloth or lid edge) is pinched. Priority-2 rim/edge fallback catches cup rims / minor depth offsets once
+        # jaws are clearly closed (grip >= 0.35).
         grab = None
-        can_grasp = (closing and not opening and st.t + 1 not in self.no_grasp_steps
-                     and not any(x.attached for x in st.objects))
+        can_grasp = (closing and not opening and pinch_ready and not flush_shut_now
+                     and st.t + 1 not in self.no_grasp_steps and not any_attached)
         if can_grasp and config.cfg.jaw_inside:
             grab, _ = jaw_pick(st.objects, kp, o, R, self.min_pts)
         elif can_grasp:
@@ -249,9 +296,30 @@ class RuleEngine:
                 key = grasp_key(ob.pts, kp, o, self.margin, self.depth, self.max_open)
                 if key[1] >= self.min_pts and key > best:
                     grab, best = ob, key
+            if grab is None and grip >= 0.35:
+                m_rim = 0.018 if config.cfg.empty_closures else 0.015
+                d_rim = 0.042 if config.cfg.empty_closures else 0.036
+                for ob in st.objects:
+                    key = grasp_key(ob.pts, kp, o, max(self.margin, m_rim), max(self.depth, d_rim), self.max_open)
+                    if key[1] >= self.min_pts and key > best:
+                        grab, best = ob, key
+        # If the grasped object was over-segmented into adjacent touching pieces inside/near the jaws, carry those
+        # touching fragments together as one rigid grasp (include temporarily snap-pinned objects; exclude huge slabs).
+        co_grab = set()
+        if grab is not None and not (grab.soft and config.cfg.soft_objects):
+            gtree = cKDTree(grab.pts)
+            for ob2 in st.objects:
+                if ob2 is grab or ob2.attached or not len(ob2.pts):
+                    continue
+                if np.ptp(ob2.pts, 0).max() > 0.28:
+                    continue
+                if float(gtree.query(ob2.pts)[0].min()) < 0.022:
+                    if (grasp_key(ob2.pts, kp, o, max(self.margin, 0.025), max(self.depth, 0.050), self.max_open)[1] >= self.min_pts
+                            or float(np.linalg.norm(ob2.pts - kp["tcp"], axis=1).min()) < 0.045):
+                        co_grab.add(ob2.id)
         for ob in st.objects:
             if ob.attached:
-                if opening:
+                if release:
                     ob.attached, ob.T_rel = False, None
                     ob.carried = False
                     ob.vel = np.zeros(3)
@@ -265,15 +333,22 @@ class RuleEngine:
                     continue
             if ob is grab:
                 ob.attached, ob.pinned = True, False
+                self._attach_grip = float(grip)
                 ob.T_rel = (ob.pts - o) @ R  # points in the effector frame
                 if ob.soft and config.cfg.soft_objects:
                     ob.drape = _drape_coords(ob.pts, o, R)
                     ob.drape_o = o.copy()
-                elif config.cfg.carry_children:  # what rests on / in the grasped object moves with it
-                    for ch in carried_children(ob, st.objects, self.bg.plane):
-                        ch.attached, ch.pinned, ch.carried = True, False, True
-                        ch.T_rel = (ch.pts - o) @ R
-                        contacts[ch.id] = CARRIED_CONTACT
+                else:
+                    for ob2 in st.objects:
+                        if ob2.id in co_grab:
+                            ob2.attached, ob2.pinned, ob2.carried = True, False, True
+                            ob2.T_rel = (ob2.pts - o) @ R
+                            contacts[ob2.id] = CARRIED_CONTACT
+                    if config.cfg.carry_children:  # what rests on / in the grasped object moves with it
+                        for ch in carried_children(ob, st.objects, self.bg.plane):
+                            ch.attached, ch.pinned, ch.carried = True, False, True
+                            ch.T_rel = (ch.pts - o) @ R
+                            contacts[ch.id] = CARRIED_CONTACT
                 contacts[ob.id] = 1.0
                 continue
             # proximity contact (touch without grasp)

@@ -47,21 +47,50 @@ def closure_windows(grip, thr, eps=0.01):
     return out
 
 
+def _is_empty_hold(q, empty):
+    if len(q) < 3 or np.median(q[1:]) >= empty:
+        return True
+    # Catch empty holds with long closing/opening ramps: >= 3 consecutive frames physically flush-shut (>= 0.989).
+    run = 0
+    for v in q:
+        if v >= 0.989:
+            run += 1
+            if run >= 3:
+                return True
+        else:
+            run = 0
+    return False
+
+
 def empty_closure_steps(grip, thr=0.12, empty=0.975):
-    """Steps of the closed segments (runs of grip > thr) in which the gripper closes fully, i.e. on nothing: the
-    median closure of the segment (after its first step) is >= `empty`. This needs the observed gripper position
-    (a closure that stops short of fully closed holds something), not the commanded one."""
+    """Steps of each individual closed hold (runs of grip > thr, split at partial openings where grip drops >= 0.12
+    and re-closes) in which the gripper closes fully, i.e. on nothing: median >= `empty`, OR >= 3 consecutive frames
+    physically flush-shut (>= 0.989) despite long closing/opening ramps. Needs observed gripper position."""
     g = np.asarray(grip)
     out, t = set(), 0
     while t < len(g):
         if g[t] > thr:
             s = t
+            peak, in_open, open_min = float(g[t]), False, float(g[t])
+            t += 1
             while t < len(g) and g[t] > thr:
+                v = float(g[t])
+                if in_open:
+                    if v > open_min + 0.03:
+                        if _is_empty_hold(g[s:t], empty):
+                            out |= set(range(s, t))
+                        s, peak, in_open = t, v, False
+                    else:
+                        open_min = min(open_min, v)
+                else:
+                    peak = max(peak, v)
+                    if v < peak - 0.12:
+                        in_open, open_min = True, v
                 t += 1
-            q = g[s:t]
-            if len(q) < 3 or np.median(q[1:]) >= empty:
+            if _is_empty_hold(g[s:t], empty):
                 out |= set(range(s, t))
-        t += 1
+        else:
+            t += 1
     return out
 
 
@@ -75,8 +104,11 @@ def lowest_tcp(emb, arm_q, grip, t0, t1):
 
 
 def lift_above_support(pts, n, d0):
-    """Shift points along the support normal n so that none lies below the support plane n.x + d0 = 0."""
-    below = -(pts @ n + d0).min()
+    """Shift points along the support normal n so the object's base (5th percentile, robust to single stereo
+    outlier pixels) does not sink below the support plane n.x + d0 = 0."""
+    if len(pts) == 0:
+        return pts
+    below = -float(np.percentile(pts @ n + d0, 5))
     return pts + n * below if below > 0 else pts
 
 
@@ -99,7 +131,7 @@ def jaw_footprint(emb, cam, q, g, n=9):
 
 
 def snap_to_grasps(objs, masks, emb, cam, arm_q, grip, plane, thr=0.12, px=5, hit_px=12, ratio_range=(0.35, 2.5),
-                   skip=frozenset()):
+                   stereo_ratio_range=None, skip=frozenset()):
     """The snap, per closing window (except those starting in `skip`): the object whose first-frame mask, dilated by
     hit_px, contains the closing point is scaled about the camera centre so that its points within px pixels of the
     closing point sit at the effector's depth, if that ratio is within ratio_range (closing is strong evidence, so the
@@ -143,8 +175,10 @@ def snap_to_grasps(objs, masks, emb, cam, arm_q, grip, plane, thr=0.12, px=5, hi
         zo = float(np.median(pz[near] if near.sum() >= sc.cnt(3) else pz))
         r = float(z[0] / zo)
         rec = dict(t=t, px=[u, v], obj=ob.id, ratio=r, window=[t0, t1])
-        lo, hi = ratio_range
+        lo, hi = stereo_ratio_range if (stereo_ratio_range is not None and getattr(ob, "stereo_valid", False)) else ratio_range
         if lo < r < hi:
+            if not hasattr(ob, "pts_presnap"):
+                ob.pts_presnap = ob.pts.copy()
             ob.pts = lift_above_support(c + (ob.pts - c) * r, n, d0)
             done.add(ob.id)
             rec["applied"] = True

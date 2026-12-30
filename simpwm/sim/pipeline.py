@@ -113,10 +113,10 @@ def hires_background_depth(bg_depth, holes, masks_hi, hw, stereo):
     return np.where(ok, z, up).astype(np.float32), dict(source="stereo_fullres+upsampled", stereo_frac=float(ok.mean()))
 
 
-def closing_points(arm_q, grip, cam, emb, skip=frozenset()):
+def closing_points(arm_q, grip, cam, emb, skip=frozenset(), return_pts=False):
     """Where the effector closes (the lowest tcp of each closing window, except windows starting in `skip`),
-    projected into the first frame: list of (u, v) pixels."""
-    grasp_px = []
+    projected into the first frame: list of (u, v) pixels (or ((u, v) list, 3D tcp list) when return_pts=True)."""
+    grasp_px, grasp_pts = [], []
     for t0, t1 in refine_state.closure_windows(grip, CLOSE_THR):
         if t0 in skip:
             continue
@@ -124,7 +124,8 @@ def closing_points(arm_q, grip, cam, emb, skip=frozenset()):
         uv, z = cam.project(p[None])
         if z[0] > 0:
             grasp_px.append((int(uv[0, 0]), int(uv[0, 1])))
-    return grasp_px
+            grasp_pts.append(p.copy())
+    return (grasp_px, grasp_pts) if return_pts else grasp_px
 
 
 def _rollout_held(engine_cls, emb, bg, fps, objs, arm_q, grip, empty):
@@ -148,7 +149,7 @@ def _rollout_inputs(arm_q, grip):
 
 
 def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), engine_cls=RuleEngine, snap=True,
-             grasp_props=True, soft_px=(), hires=None, frame0_hi=None):
+             grasp_props=True, soft_px=(), hires=None, frame0_hi=None, render_frames=True):
     """Proxy of one clip.
 
     frame0: first frame (H, W, 3) uint8 at the simulation resolution; arm_q (T, n_joints) and grip (T,) in [0, 1]: the
@@ -192,11 +193,12 @@ def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), en
     k = int(np.argmin(low[:, 2]))
     empty = refine_state.empty_closure_steps(grip) if config.cfg.empty_closures else frozenset()
     info["empty_closure_steps"] = len(empty)
-    grasp_px = closing_points(arm_q, grip, cam, emb, skip=empty)
+    grasp_px, grasp_pts = closing_points(arm_q, grip, cam, emb, skip=empty, return_pts=True)
     try:
         objs, bg, iinfo, dbg = init_state.build(frame0, emb, cam, arm_q[0], grip[0], phrases=phrases,
                                                 tcp_zmin=float(low[k, 2]), work_xy=low[k, :2],
-                                                grasp_px=grasp_px if grasp_props else ())
+                                                grasp_px=grasp_px if grasp_props else (),
+                                                grasp_pts=grasp_pts if grasp_props else ())
     finally:
         if use_hi:
             init_state.FRAME_HI = None
@@ -220,7 +222,13 @@ def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), en
     if config.cfg.soft_objects:
         info["soft"] = mark_soft(objs, dbg["obj_masks"], soft_px, bg.plane)
     if snap:
-        info["snap"] = refine_state.snap_to_grasps(objs, dbg["obj_masks"], emb, cam, arm_q, grip, bg.plane, skip=empty)
+        # Calibrated metric stereo objects are already accurate to ~1-3 cm, so keep their snap ratio tight;
+        # in open-loop command mode (empty_closures=False), tighten hit_px moderately so empty closures beside an
+        # object are less likely to snap it into the jaws while keeping real stereo grasps intact.
+        snap_hit_px = 12 if config.cfg.empty_closures else 8
+        st_rr = (0.74, 1.36) if config.cfg.empty_closures else (0.78, 1.28)
+        info["snap"] = refine_state.snap_to_grasps(objs, dbg["obj_masks"], emb, cam, arm_q, grip, bg.plane,
+                                                   hit_px=snap_hit_px, stereo_ratio_range=st_rr, skip=empty)
         if config.cfg.pin:
             # the snap moves an object along its camera ray to where the jaws close, which can leave it above the
             # support; without pinning it would fall before the jaws close
@@ -253,7 +261,8 @@ def generate(frame0, arm_q, grip, cam, emb, fps, refine_cam=True, phrases=(), en
         states.append(dict(t=t, grip=st.grip, contacts=dict(st.contacts), tcp=emb.keypoints()["tcp"].tolist(),
                            objects=[dict(id=o.id, centroid=o.pts.mean(0).tolist(), attached=o.attached)
                                     for o in st.objects]))
-        frames.append(raster.render(cam, emb, st, bg))
+        if render_frames:
+            frames.append(raster.render(cam, emb, st, bg))
         if hires is not None and t in hires[1]:
             d, c, con, shade_hi[t] = raster.render(hires[0], emb, st, bg, shade=True, tex=tex)
             frames_hi[t] = (d, c, con)
