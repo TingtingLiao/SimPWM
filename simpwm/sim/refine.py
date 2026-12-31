@@ -23,9 +23,30 @@ from simpwm.sim.engine import JAW_HALF_W, JAW_PALM, JAW_TIP, JAW_Y_MARGIN, effec
 
 
 def closure_onsets(grip, thr):
-    """Steps at which the closure crosses thr upwards."""
+    """Steps at which the gripper begins closing: either crossing `thr` upwards, OR re-closing (`g > open_min + 0.03`)
+    after a partial opening (`g < peak - 0.12`) without dropping all the way below `thr`."""
     g = np.asarray(grip)
-    return [t for t in range(1, len(g)) if g[t] > thr >= g[t - 1]]
+    out = []
+    peak, in_open, open_min = 0.0, False, 0.0
+    for t in range(1, len(g)):
+        v = float(g[t])
+        if v <= thr:
+            in_open, peak = False, v
+            continue
+        if float(g[t - 1]) <= thr:
+            out.append(t)
+            peak, in_open = v, False
+        elif in_open:
+            if v > open_min + 0.03:
+                out.append(t)
+                peak, in_open = v, False
+            else:
+                open_min = min(open_min, v)
+        else:
+            peak = max(peak, v)
+            if v < peak - 0.12:
+                in_open, open_min = True, v
+    return out
 
 
 def closure_windows(grip, thr, eps=0.01):
@@ -151,7 +172,7 @@ def snap_to_grasps(objs, masks, emb, cam, arm_q, grip, plane, thr=0.12, px=5, hi
         u, v = int(uv[0, 0]), int(uv[0, 1])
         if z[0] <= 0 or not (0 <= u < W and 0 <= v < H):
             continue
-        hit = [i for i, m in enumerate(dil) if m[v, u] and objs[i].id not in done]
+        hit = [i for i, m in enumerate(dil) if m[v, u] and objs[i].id not in done and len(objs[i].pts) > 0]
         if not hit:
             log.append(dict(t=t, px=[u, v], hit=None, window=[t0, t1]))
             continue
@@ -205,18 +226,20 @@ def phantom_grasps(objs, emb, arm_q, grip, plane, thr=0.12, skip=frozenset(), mi
             emb.set_state(arm_q[t], grip[t])
             o, R, kp = effector_frame(emb)
             poses.append((t, o, R, {k: kp[k] for k in ("pad_l", "pad_r", "tcp")}))
-        if config.cfg.jaw_inside:  # something is already inside the jaw volume at some step of the window
-            if any(jaw_inside(ob.pts, kp, o, R)[0].sum() >= sc.cnt(min_pts) for ob in objs for _, o, R, kp in poses):
+        if only is None:
+            if config.cfg.jaw_inside:  # something is already inside the jaw volume at some step of the window
+                if any(jaw_inside(ob.pts, kp, o, R)[0].sum() >= sc.cnt(min_pts) for ob in objs for _, o, R, kp in poses):
+                    continue
+            elif any(grasp_key(ob.pts, kp, o, margin, depth, max_open)[1] >= sc.cnt(min_pts)
+                     for ob in objs for _, o, _, kp in poses):
                 continue
-        elif any(grasp_key(ob.pts, kp, o, margin, depth, max_open)[1] >= sc.cnt(min_pts)
-                 for ob in objs for _, o, _, kp in poses):
-            continue
         t, o, R, kp = poses[-1]  # the gripper stalls at the end of the closing window
         w = float(np.clip(np.linalg.norm(kp["pad_r"] - kp["pad_l"]), 0.01, max_open))
         half = np.array([w / 2, 0.6 * w / 2 + 0.005, 0.6 * w / 2 + 0.005])  # x = across the jaws (effector frame)
         local = rng.uniform(-1, 1, (sc.cnt(n_pts), 3)) * half
         pts = lift_above_support(local @ R.T + o, n, d0)
         ob = Obj(id=len(objs), name=f"phantom{len(objs)}", pts=pts, radius=0.004, pix=0, pinned=True)
+        ob.active_from = int(t0)
         objs.append(ob)
         log.append(dict(t=int(t), obj=ob.id, width_m=round(w, 4)))
     return log

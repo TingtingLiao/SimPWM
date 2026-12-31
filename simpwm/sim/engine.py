@@ -188,6 +188,8 @@ def _drape(ob, o, R, plane):
             mv = o - ob.drape_o
             mv -= (mv @ n) * n
             pts[lie] = ob.pts[lie] + mv
+            below = -(pts[lie] @ n + d)
+            pts[lie] = pts[lie] + np.maximum(below, 0.0)[:, None] * n[None]
         else:
             L = r[lie] - H[lie]
             dist = np.linalg.norm(q, axis=1) + 1e-9
@@ -212,6 +214,7 @@ class RuleEngine:
         self._attach_grip = 0.0
         self._open_zero_steps = 0
         self._full_shut_steps = 0
+        self._fast_open_steps = 0
         self._stall_steps = 0
         self._prev_grip = 0.0
         self._in_open = False
@@ -263,15 +266,20 @@ class RuleEngine:
         flush_shut_now = config.cfg.empty_closures and (self._full_shut_steps >= 2)
         if any_attached:
             self._attach_grip = max(self._attach_grip, float(grip))
-            # Release once effective closure drops below wide-open threshold (<0.30 / attach_grip-0.18) or 2 zero
-            # frames: measured grip_obs uses zero extra software lag (high post_release_stay), commanded grip_cmd
-            # uses 0.15s actuator lag.
+            # Release once effective closure drops below wide-open threshold (<0.30 / attach_grip-0.18), 2 zero
+            # frames, OR fast continuous opening ramp (>0.06/frame for >=2 frames in measured mode -> crisp release!).
+            if float(grip) < self._prev_grip - 0.06:
+                self._fast_open_steps += 1
+            else:
+                self._fast_open_steps = 0
             rel_thr = max(self.close_thr, min(0.30, self._attach_grip - 0.18))
             soft_held = any(x.soft for x in st.objects if x.attached)
             flush_shut = config.cfg.empty_closures and (self._full_shut_steps >= (3 if soft_held else 2))
+            fast_open = config.cfg.empty_closures and (self._fast_open_steps >= 2) and (float(grip) < self._attach_grip - 0.12)
             release = ((self._g_eff < rel_thr) or (self._open_zero_steps >= 2)
-                       or (st.t + 1 in self.no_grasp_steps) or flush_shut)
+                       or (st.t + 1 in self.no_grasp_steps) or flush_shut or fast_open)
         else:
+            self._fast_open_steps = 0
             release = False
         # Require jaws to have closed enough to actually pinch (grip >= 0.28, or stalled >= 2 frames above close_thr
         # for wide objects) so descending open jaws at grip=0.15 never snag passing neighboring objects.
@@ -288,18 +296,20 @@ class RuleEngine:
         grab = None
         can_grasp = (closing and not opening and pinch_ready and not flush_shut_now
                      and st.t + 1 not in self.no_grasp_steps and not any_attached)
+        # Only objects already active at this step can be grasped (late-discovered objects use `active_from`).
+        eligible = [ob for ob in st.objects if st.t + 1 >= getattr(ob, "active_from", 0)]
         if can_grasp and config.cfg.jaw_inside:
-            grab, _ = jaw_pick(st.objects, kp, o, R, self.min_pts)
+            grab, _ = jaw_pick(eligible, kp, o, R, self.min_pts)
         elif can_grasp:
             best = (False, 0)
-            for ob in st.objects:
+            for ob in eligible:
                 key = grasp_key(ob.pts, kp, o, self.margin, self.depth, self.max_open)
                 if key[1] >= self.min_pts and key > best:
                     grab, best = ob, key
             if grab is None and grip >= 0.35:
                 m_rim = 0.018 if config.cfg.empty_closures else 0.015
                 d_rim = 0.042 if config.cfg.empty_closures else 0.036
-                for ob in st.objects:
+                for ob in eligible:
                     key = grasp_key(ob.pts, kp, o, max(self.margin, m_rim), max(self.depth, d_rim), self.max_open)
                     if key[1] >= self.min_pts and key > best:
                         grab, best = ob, key
@@ -352,14 +362,16 @@ class RuleEngine:
                 contacts[ob.id] = 1.0
                 continue
             # proximity contact (touch without grasp)
+            if not len(ob.pts):
+                continue
             dmin = min(np.linalg.norm(ob.pts - kp[k], axis=1).min() for k in ("pad_l", "pad_r", "tcp"))
             if dmin < 0.02:
                 contacts[ob.id] = float(np.clip(1 - dmin / 0.02, 0, 1)) * 0.5
         # gravity for free objects, resting on the scene and the other objects
         for ob in st.objects:
-            if ob.attached or ob.pinned:
+            if ob.attached or ob.pinned or not len(ob.pts):
                 continue
-            others = [x.pts for x in st.objects if x is not ob and not x.attached]
+            others = [x.pts for x in st.objects if x is not ob and not x.attached and len(x.pts)]
             hm = self.hm.with_points(np.concatenate(others)) if others else self.hm
             n, d = self.bg.plane[:3], self.bg.plane[3]
             plane_z = -(ob.pts[:, :2] @ n[:2] + d) / max(n[2], 1e-6)
@@ -381,6 +393,9 @@ class RuleEngine:
             # support plane so objects released under shelves/faucets fall cleanly instead of teleporting upward.
             h_q = np.where(h_q > ob.pts[:, 2] + 0.03, -np.inf, h_q)
             floor = np.maximum(h_q, np.where(plane_z <= ob.pts[:, 2] + 0.03, plane_z, -np.inf))
+            if not np.isfinite(floor).any():
+                ob.vel[:] = 0
+                continue
             gap = float((ob.pts[:, 2] - floor).min())
             if gap > 0.004 or ob.vel[2] < 0:
                 ob.vel[2] -= G * self.dt
